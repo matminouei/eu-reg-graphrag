@@ -42,7 +42,7 @@ def log_run(query: str, result: dict) -> None:
         route, retr, gen = tr["route"], tr["retrieve"], tr["generate"]
 
         with lf.start_as_current_observation(
-            name="rag-query", as_type="span", input={"query": query}
+            name="rag-query", as_type="span", input={"query": query, "scope": tr.get("scope")}
         ):
             with lf.start_as_current_observation(
                 name="route", as_type="span",

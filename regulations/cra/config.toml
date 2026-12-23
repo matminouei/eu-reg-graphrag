@@ -1,0 +1,13 @@
+slug = "cra"
+celex = "32024R2847"
+title = "Regulation (EU) 2024/2847 (Cyber Resilience Act)"
+aliases = ["CRA", "Cyber Resilience Act"]
+language = "EN"
+source = "OJ_L_202402847_EN_TXT.html"
+
+# Initial snapshot measurements, to be reviewed when changing the source.
+[expected]
+articles = 71
+paragraphs = 305
+recitals = 130
+annexes = 8

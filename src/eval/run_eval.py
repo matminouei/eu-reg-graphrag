@@ -15,35 +15,44 @@ Run (repeat until DONE):  uv run python -m src.eval.run_eval [--strategies vecto
 
 import argparse
 import json
-import re
+from src.regulations import scope_regs, cli_scope, scope_arg
+from src.identifiers import provision
+from src.app.cache import versions
 from pathlib import Path
 
 from src.agent.agent import ask_traced
 from src.config import GEN_MODEL, ROUTER_MODEL
 
 GOLD_PATH = Path("data/eval/gold.json")
-RESULTS_PATH = Path("data/eval/results.json")
+RESULTS_PATH = Path("data/eval/results_multi.json")
 STRATEGIES = ["vector", "graph", "hybrid"]
 
-_ART = re.compile(r"Article\s+(\d+)")
-_ANX = re.compile(r"Annex\s+([IVXLC]+)")
+def cases(scope):
+    for reg in scope_regs(scope):
+        path = GOLD_PATH if reg.slug == "ai_act" else Path("regulations") / reg.slug / "gold.json"
+        for q in json.loads(path.read_text()):
+            expected = [provision(reg.celex, article=n) for n in q["expected_articles"]]
+            expected.extend(provision(reg.celex, annex=n) for n in q["expected_annexes"])
+            yield {**q, "scope": [reg.slug], "expected": expected}
+    if len(scope) > 1:
+        for q in json.loads(Path("data/eval/cross_regulation.json").read_text()):
+            if set(q["scope"]) <= set(scope):
+                yield q
 
 
-def cited(citations: list[str]) -> tuple[set, set]:
-    """Extract referenced article numbers + annex romans from citation strings."""
-    arts, annexes = set(), set()
-    for c in citations:
-        arts.update(int(m.group(1)) for m in _ART.finditer(c))
-        annexes.update(m.group(1) for m in _ANX.finditer(c))
-    return arts, annexes
+def context_recall(expected, units):
+    got = {u["provision_id"] for u in units}
+    return len(set(expected) & got) / len(set(expected)) if expected else None
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=STRATEGIES)
-    strategies = ap.parse_args().strategies
+    scope_arg(ap)
+    args = ap.parse_args()
+    strategies = args.strategies
 
-    gold = json.loads(GOLD_PATH.read_text(encoding="utf-8"))
+    gold = list(cases(cli_scope(args)))
     results = []
     if RESULTS_PATH.exists():
         results = json.loads(RESULTS_PATH.read_text(encoding="utf-8"))
@@ -53,24 +62,21 @@ def main() -> None:
             f"{RESULTS_PATH} holds results from other models {stale}; archive it "
             "before evaluating with " + GEN_MODEL
         )
+    if any(r["versions"] != versions(r["scope"]) for r in results):
+        raise SystemExit("Archive the previous results before changing corpus versions")
     done = {(r["id"], r["strategy"]) for r in results}
 
     todo = [(q, s) for q in gold for s in strategies if (q["id"], s) not in done]
     print(f"{len(done)} done, {len(todo)} to run")
 
     for q, strategy in todo:
-        res = ask_traced(q["question"], strategy)
+        res = ask_traced(q["question"], strategy, q["scope"])
         if fb := res["trace"]["retrieve"].get("fallback"):
             # A degraded run would be scored as the wrong strategy — never record it.
             raise SystemExit(f"aborting [{q['id']} {strategy}]: {fb}")
         units = res["trace"]["retrieve"]["units"]
         citations = [u["citation"] for u in units]
-        got_art, got_anx = cited(citations)
-
-        exp_art, exp_anx = set(q["expected_articles"]), set(q["expected_annexes"])
-        hits = len(exp_art & got_art) + len(exp_anx & got_anx)
-        need = len(exp_art) + len(exp_anx)
-        recall = hits / need if need else None
+        recall = context_recall(q["expected"], units)
 
         results.append({
             "id": q["id"],
@@ -82,9 +88,9 @@ def main() -> None:
             "reference_answer": q["reference_answer"],
             "answer": res["answer"],
             "retrieved_citations": citations,
-            "contexts": [p["text"] for p in res.get("passages", [])],
-            "expected_articles": q["expected_articles"],
-            "expected_annexes": q["expected_annexes"],
+            "contexts": [res["trace"]["generate"]["context"]],
+            "scope": q["scope"], "versions": versions(q["scope"]),
+            "expected": q["expected"], "retrieved_ids": [u["provision_id"] for u in units],
             "context_recall": recall,
             "retrieve_latency": res["trace"]["retrieve"]["latency"],
             "gen_tokens": res["trace"]["generate"]["tokens"]["total"],

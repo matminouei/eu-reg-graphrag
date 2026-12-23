@@ -26,3 +26,8 @@ data/eval/results.json
 *.db
 qdrant_storage/
 data/eval/archive/
+
+# Multi-regulation artifacts
+data/qdrant_multi/
+data/cache/*/sample_answers.json
+data/eval/results_multi.json

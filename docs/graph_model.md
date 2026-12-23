@@ -1,6 +1,38 @@
 # Knowledge graph model
 
-The graph the AI Act corpus is loaded into (Neo4j). Spec for `src/graph/`.
+## Multi-regulation schema (version 2)
+
+`Document.celex` identifies the law. Each Article, Paragraph, Recital and Annex also has the label `Provision`. Its globally unique `id` combines CELEX, type and HTML anchor. The original anchor is available as `local_id`. Each node stores a readable `citation` and a `provision_id` for evaluation. Paragraphs use their parent article as the scoring unit.
+
+```text
+Document ─CONTAINS─► Article ─CONTAINS─► Paragraph
+         ├─────────► Annex
+         └─────────► Recital
+
+CRA, Article 12(1) ─REFERENCES {scope: external}─► AI Act, Article 15
+```
+
+The loader stores raw references and offsets on each managed edge. Document properties `mentions` and `unresolved` retain JSON for deterministic retries. One edge may represent multiple mentions. [Graph loading instructions](../README.md#run-locally) and the [migration plan](multi_regulation_plan.md#migration-and-rollback) cover setup.
+
+To compare identically numbered articles in the Neo4j graph view, run
+
+```cypher
+MATCH path=(d:Document)-[:CONTAINS]->(a:Article {number:6})-[:CONTAINS]->(p:Paragraph)
+RETURN path
+```
+
+To count reference edges by law and scope, run
+
+```cypher
+MATCH (a:Provision)-[r:REFERENCES]->(b:Provision)
+RETURN a.celex, b.celex, r.scope, count(*) AS edges
+```
+
+---
+
+## Historical AI Act-only design
+
+The following notes describe the original schema and its unqualified IDs. Use the version 2 format above for new queries.
 
 ## Type of graph — and why
 

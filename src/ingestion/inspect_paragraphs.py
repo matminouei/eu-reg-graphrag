@@ -1,40 +1,27 @@
-"""
-Module 1 probe — look INSIDE one article (Article 6) to see exactly how
-paragraphs and lettered points (a)(b)(c) are marked up, before we write the
-piece-2 parser. Measure, don't guess.
+"""Inspect paragraphs in a registered EUR-Lex export."""
 
-Run:  uv run python src/ingestion/inspect_paragraphs.py
-"""
+if __package__:
+    from .inspection import inspect_source
+else:
+    from inspection import inspect_source
 
-import warnings
-from pathlib import Path
+from src.ingestion.eurlex_parser import norm
 
-from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+soup, args = inspect_source(article=True)
 
-warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
-
-
-def norm(s: str) -> str:
-    return s.replace("\xa0", " ").strip()
-
-
-soup = BeautifulSoup(
-    Path("data/raw/ai_act_32024R1689.html").read_text(encoding="utf-8"), "lxml"
-)
-
-container = soup.find(id="art_6")
+container = soup.find(id=f"art_{args.article}")
 
 # 1. What are the DIRECT children of the article container, and their ids?
-print("=== direct children of div#art_6 ===")
+print(f"=== direct children of div#art_{args.article} ===")
 for child in container.find_all(recursive=False):
     cls = child.get("class")
     cid = child.get("id")
     print(f"  <{child.name}> id={cid!r} class={cls}")
 
 # 2. The paragraph divs: id pattern, the oj-normal text, and any table.
-print("\n=== paragraph-level divs (id like 006.00x) ===")
+print("\n=== paragraph-level divs ===")
 for div in container.find_all("div", id=True):
-    if div.get("id", "").startswith("006."):
+    if div.get("id", "").startswith(f"{args.article:03d}."):
         normals = div.find_all("p", class_="oj-normal", recursive=False)
         tables = div.find_all("table", recursive=False)
         first_text = norm(normals[0].get_text()) if normals else "(no oj-normal)"
@@ -50,4 +37,4 @@ if table:
         rendered = [norm(c.get_text(" "))[:60] for c in cells]
         print(f"  row {i}: {len(cells)} cells -> {rendered}")
 else:
-    print("  (no table in Article 6)")
+    print(f"  (no table in Article {args.article})")

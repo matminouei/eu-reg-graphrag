@@ -13,7 +13,6 @@ Run:  uv run python -m src.agent.agent "your question"
 """
 
 import os
-import sys
 import threading
 import time
 from typing import Annotated
@@ -27,10 +26,12 @@ from typing_extensions import TypedDict
 from src.agent.observability import log_run
 from src.agent.router import route_with_meta
 from src.config import ROUTER_MODEL, reasoning_kw
-from src.retrieval.graph_search import ensure_fulltext_index, graph_retrieve
+from src.retrieval.graph_search import graph_retrieve
 from src.retrieval.hybrid import hybrid_retrieve
 from src.retrieval.rag import generate_with_meta
-from src.retrieval.search import search
+from src.retrieval.search import hit_unit, search
+from src.agent.scope import resolve_scope, Clarification
+from src.regulations import query_args, scope_regs
 
 load_dotenv()
 
@@ -50,7 +51,7 @@ def condense_query(history: list[tuple[str, str]], question: str) -> str:
             messages=[
                 {"role": "system", "content":
                     "Rewrite the user's latest message into a single standalone question "
-                    "about the EU AI Act, resolving references like 'it', 'that', 'they'. "
+                    "about the selected EU regulations, preserving their names and provision numbers, resolving references like 'it', 'that', 'they'. "
                     "If it is already standalone, return it unchanged. Output only the question."},
                 {"role": "user", "content": f"Conversation so far:\n{convo}\n\nLatest message: {question}"},
             ],
@@ -88,7 +89,6 @@ def get_driver():
                 )
                 try:
                     driver.verify_connectivity()  # not retried: a dead DB fails in ~1s
-                    ensure_fulltext_index(driver)
                 except Exception:
                     driver.close()
                     raise
@@ -102,6 +102,7 @@ def _merge(a: dict, b: dict) -> dict:
 
 class AgentState(TypedDict, total=False):
     query: str
+    scope: tuple[str, ...]
     forced_strategy: str | None
     strategy: str
     passages: list
@@ -118,6 +119,8 @@ def _retrieval_detail(strategy: str, units: list, latency: float) -> dict:
         "units": [
             {
                 "citation": u["citation"],
+                "celex": u.get("celex"),
+                "provision_id": u.get("provision_id"),
                 "score": u.get("score"),
                 "via_reference": u.get("via_reference", False),
                 "from_seed": u.get("from_seed"),
@@ -147,11 +150,7 @@ def route_node(state: AgentState) -> dict:
 
 def vector_node(state: AgentState) -> dict:
     t0 = time.time()
-    hits = search(state["query"], 5)
-    units = [
-        {"citation": h.payload["citation"], "text": h.payload["text"], "score": round(h.score, 3)}
-        for h in hits
-    ]
+    units = [hit_unit(h) for h in search(state["query"], 5, state.get("scope"))]
     return {"passages": units, "trace": {"retrieve": _retrieval_detail("vector", units, time.time() - t0)}}
 
 
@@ -162,7 +161,13 @@ def _graph_or_fallback(strategy: str, retrieve, state: AgentState) -> dict:
     t0 = time.time()
     if time.time() >= _graph_down_until:
         try:
-            units = retrieve(get_driver(), state["query"])
+            driver = get_driver()
+            scope = state.get("scope")
+            from src.app.health import check_graph
+            check_graph(driver, scope)
+            units = retrieve(driver, state["query"], scope=scope)
+            if {r.celex for r in scope_regs(state.get("scope"))} - {u["celex"] for u in units}:
+                raise RuntimeError("Missing selected graph evidence")
             return {"passages": units,
                     "trace": {"retrieve": _retrieval_detail(strategy, units, time.time() - t0)}}
         except Exception as e:
@@ -215,11 +220,13 @@ def build_agent():
 AGENT = build_agent()
 
 
-def ask_traced(query: str, strategy: str | None = None) -> dict:
+def ask_traced(query: str, strategy: str | None = None, scope=None) -> dict:
     """Run the agent and return full state incl. trace. strategy=None -> agent routes.
     Also logs the run to Langfuse (best-effort)."""
     t0 = time.time()
-    state = AGENT.invoke({"query": query, "forced_strategy": strategy, "trace": {}})
+    scope = resolve_scope(query, scope)
+    state = AGENT.invoke({"query": query, "scope": scope, "forced_strategy": strategy,
+                          "trace": {"scope": list(scope)}})
     state["trace"]["total_latency"] = time.time() - t0
     log_run(query, state)
     return state
@@ -230,8 +237,11 @@ def ask(query: str) -> dict:
 
 
 if __name__ == "__main__":
-    query = " ".join(sys.argv[1:]) or "What makes an AI system high-risk?"
-    result = ask_traced(query)
+    query, scope = query_args()
+    try:
+        result = ask_traced(query, scope=scope)
+    except Clarification as error:
+        raise SystemExit(str(error))
     tr = result["trace"]
     print(f"Q: {query}")
     print(f"strategy: {result['strategy']} ({'manual' if tr['route'].get('manual') else 'auto'})")

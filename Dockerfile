@@ -1,7 +1,12 @@
-# EU AI Act GraphRAG — container for the Streamlit chat UI.
-# One image, two targets: Hugging Face Spaces (Docker SDK) and AWS (App Runner/ECS).
-# Listens on 7860 (HF default). Secrets (GROQ/NEO4J/LANGFUSE) come from env vars —
-# see .env.example; on HF they are set as Space secrets.
+# Select public processed artifacts without copying local databases or secrets.
+ARG REGULATIONS=ai_act
+FROM python:3.12-slim AS artifacts
+ARG REGULATIONS
+WORKDIR /inputs
+COPY regulations/ regulations/
+COPY data/ data/
+COPY scripts/package_data.py scripts/
+RUN python scripts/package_data.py /export --regulation "$REGULATIONS"
 
 FROM python:3.12-slim
 
@@ -21,19 +26,18 @@ WORKDIR /home/user/app
 COPY --chown=user pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
+# Bake the embedding model before copying code or data to reuse this layer.
+COPY --chown=user src/retrieval/embed.py ./src/retrieval/embed.py
+RUN python -c "from src.retrieval.embed import get_model; get_model()"
+ENV HF_HUB_OFFLINE=1
+
 # 2) App code.
 COPY --chown=user src/ ./src/
 
-# 3) Prebuilt data artifacts (the corpus + embeddings) and the sample-answer cache.
-#    Qdrant is rebuilt from the embeddings on first launch (seconds); Neo4j is the
-#    managed AuraDB instance reached via env vars.
-COPY --chown=user data/processed/ai_act.json \
-                   data/processed/ai_act_chunks.jsonl \
-                   data/processed/embeddings.npy ./data/processed/
-COPY --chown=user data/cache/ ./data/cache/
-
-# 4) Bake the embedding model into the image so cold starts don't re-download it.
-RUN python -c "from src.retrieval.embed import get_model; get_model()"
+COPY --chown=user regulations/ ./regulations/
+ARG REGULATIONS
+ENV REGULATIONS=$REGULATIONS
+COPY --from=artifacts --chown=user /export/data/ ./data/
 
 EXPOSE 7860
 
@@ -42,9 +46,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:7860/_stcore/health', timeout=4).status == 200 else 1)"
 
 # Boot: build the vector index + log a dependency health report, then start the
-# app regardless (every dependency degrades gracefully; the log says what's wrong).
+# app if the required vector index is healthy.
 # Run from the venv directly: `uv run` would try to re-sync the project at startup.
-CMD ["sh", "-c", "python -m src.app.health; exec streamlit run src/app/streamlit_app.py \
+CMD ["sh", "-c", "python -m src.app.health && exec streamlit run src/app/streamlit_app.py \
      --server.port=7860 --server.address=0.0.0.0 --server.headless=true \
      --server.enableCORS=false --server.enableXsrfProtection=false \
      --browser.gatherUsageStats=false --client.toolbarMode=viewer"]

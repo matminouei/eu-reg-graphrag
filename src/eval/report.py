@@ -1,5 +1,5 @@
 """
-Module 6 — print the evaluation scorecard (markdown) straight from results.json.
+Module 6 — print the evaluation scorecard (markdown) straight from results_multi.json.
 
 Docs tables should be pasted from this output, never typed by hand, so published
 numbers always match one consistent run (same models, same corpus).
@@ -34,6 +34,15 @@ def main() -> None:
     print("|----------|:--------------:|:------------:|:-----------:|")
     for s in strategies:
         print(f"| {s} | " + " | ".join(mean([r.get(m) for r in by[s]]) for m in METRICS) + " |")
+
+    print("\n| Scope | Strategy | Recall | Faithfulness | Correctness |")
+    print("|---|---|---:|---:|---:|")
+    for scope in sorted({tuple(r["scope"]) for r in results}):
+        for strategy in strategies:
+            rows = [r for r in by[strategy] if tuple(r["scope"]) == scope]
+            if rows:
+                cells = [mean([r.get(m) for r in rows]) for m in METRICS]
+                print(f"| {', '.join(scope)} | {strategy} | " + " | ".join(cells) + " |")
 
     categories = list(dict.fromkeys(r["category"] for r in results))
     for metric in ("context_recall", "correctness"):

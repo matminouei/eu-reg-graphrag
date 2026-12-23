@@ -1,0 +1,26 @@
+[
+  {
+    "id": "cra-definition",
+    "category": "definition",
+    "question": "How does the CRA define a product with digital elements?",
+    "expected_articles": [3],
+    "expected_annexes": [],
+    "reference_answer": "Article 3(1) includes software or hardware products and their remote data processing solutions, including separately marketed software or hardware components."
+  },
+  {
+    "id": "cra-products",
+    "category": "cross_reference",
+    "question": "Which CRA annex lists the important product categories referred to by Article 7?",
+    "expected_articles": [7],
+    "expected_annexes": ["III"],
+    "reference_answer": "CRA Article 7 refers to the categories in Annex III."
+  },
+  {
+    "id": "cra-manufacturers",
+    "category": "obligation_lookup",
+    "question": "Which CRA requirements does Article 13(1) point manufacturers to?",
+    "expected_articles": [13],
+    "expected_annexes": ["I"],
+    "reference_answer": "CRA Article 13(1) refers to the essential cybersecurity requirements in Part I of Annex I."
+  }
+]

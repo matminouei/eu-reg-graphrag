@@ -25,7 +25,7 @@ load_dotenv()
 STRATEGIES = {"vector", "graph", "hybrid"}
 
 ROUTER_SYSTEM = (
-    "You route questions about the EU AI Act to ONE retrieval strategy. "
+    "You route questions about EU regulations including the Cyber Resilience Act to ONE retrieval strategy. "
     "Reply with exactly one word — vector, graph, or hybrid — and nothing else.\n"
     "- vector: the definition of a single term, or what one named provision says "
     "(e.g. 'what is a provider?', 'what does Article 5 say?').\n"

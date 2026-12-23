@@ -10,12 +10,12 @@ Two steps that vector search can't do together:
 Run:  uv run python -m src.retrieval.graph_search "your question"
 """
 
-import os
 import re
-import sys
+
 
 from dotenv import load_dotenv
-from neo4j import GraphDatabase
+from src.regulations import interleave, query_args, scope_regs
+from src.identifiers import node_id
 
 load_dotenv()
 
@@ -60,19 +60,6 @@ def explicit_seeds(query: str) -> list[str]:
     return seeds
 
 
-def entry_nodes(driver, query: str, k: int = 5) -> list[dict]:
-    """Top-k entry nodes by full-text relevance."""
-    records = driver.execute_query(
-        f"CALL db.index.fulltext.queryNodes('{FULLTEXT_INDEX}', $q) "
-        "YIELD node, score "
-        "RETURN labels(node)[0] AS label, node.id AS id, "
-        "       coalesce(node.title, '') AS title, score "
-        "ORDER BY score DESC LIMIT $k",
-        q=_lucene_clean(query), k=k,
-    ).records
-    return [dict(r) for r in records]
-
-
 def cite_from_id(nid: str) -> str:
     """Human citation from a node/paragraph id."""
     if nid.startswith("art_"):
@@ -87,95 +74,84 @@ def cite_from_id(nid: str) -> str:
     return nid
 
 
-def expand_from_seeds(driver, seeds: list[str], max_units: int = 10) -> list[dict]:
-    """1-hop REFERENCES expansion from given seed node ids -> text units.
-
-    Shared by graph retrieval (seeds from full-text) and hybrid retrieval (seeds
-    from vector search). The graph's edge: it pulls in REFERENCES-linked
-    provisions (e.g. Article 6 -> Annex III) even when their wording doesn't
-    match the query. Article nodes carry only a title, so they're expanded to
-    their paragraph text.
-    """
-    # Focus set = seeds + the nodes they reference (1 hop out).
-    rows = driver.execute_query(
-        "UNWIND $ids AS sid MATCH (s {id: sid}) "
-        "OPTIONAL MATCH (s)-[:REFERENCES]->(t) "
-        "RETURN sid AS seed, collect(DISTINCT t.id) AS refs",
-        ids=seeds,
-    ).records
-    focus, ref_targets = list(seeds), set()
-    for r in rows:
-        for t in r["refs"]:
-            if t and t not in focus:
-                focus.append(t)
-                ref_targets.add(t)
-
-    # Resolve focus nodes to text units (Article -> its paragraphs; others -> self).
-    recs = driver.execute_query(
-        """
-        UNWIND $ids AS fid
-        MATCH (f {id: fid})
-        CALL (f) {
-            MATCH (f:Article)-[:CONTAINS]->(p:Paragraph)
-            RETURN p.id AS id, p.text AS text
-            UNION
-            WITH f WHERE NOT f:Article
-            RETURN f.id AS id, f.text AS text
-        }
-        RETURN fid, id, text
-        """,
-        ids=focus,
-    ).records
-
-    # Group units by their focus node, then emit in focus order (entries first),
-    # capping per source so one big article can't flood the context budget.
-    by_fid: dict[str, list] = {}
-    for r in recs:
-        if r["text"]:
-            by_fid.setdefault(r["fid"], []).append((r["id"], r["text"]))
-
-    units, seen, per_source = [], set(), 4
-    for fid in focus:
-        for uid, text in by_fid.get(fid, [])[:per_source]:
-            if uid in seen:
-                continue
-            seen.add(uid)
-            units.append({
-                "citation": cite_from_id(uid),
-                "text": text,
-                "via_reference": fid in ref_targets,
-                "from_seed": cite_from_id(fid),
-            })
-            if len(units) >= max_units:
-                return units
-    return units
+def entry_nodes(driver, query, celex, k=3):
+    text = _lucene_clean(query)
+    if not text:
+        return []
+    return [r["id"] for r in driver.execute_query("""
+        CALL db.index.fulltext.queryNodes('nodeText', $q) YIELD node, score
+        WHERE node:Provision AND node.celex=$c
+        RETURN node.id AS id ORDER BY score DESC, id LIMIT $k
+    """, q=text, c=celex, k=k).records]
 
 
-def graph_retrieve(driver, query: str, k_entry: int = 3, max_units: int = 10) -> list[dict]:
-    """Graph retrieval: explicit refs + full-text entry, then REFERENCES expansion."""
-    seeds = explicit_seeds(query) + [r["id"] for r in entry_nodes(driver, query, k_entry)]
-    return expand_from_seeds(driver, list(dict.fromkeys(seeds)), max_units)
+def seeds_for(reg, query):
+    seeds = []
+    for local in explicit_seeds(query):
+        kind = "article" if local.startswith("art_") else "annex"
+        seeds.append(node_id(reg.celex, kind, local))
+    for art, para in re.findall(r"article\s+(\d+)\((\d+)\)", query, re.I):
+        seeds.insert(0, node_id(reg.celex, "paragraph", f"{int(art):03d}.{int(para):03d}"))
+    return seeds
+
+
+def expand_from_seeds(driver, seeds, scope, max_units=10):
+    """Expand article seeds into paragraphs before following one outgoing reference."""
+    codes = [r.celex for r in scope_regs(scope)]
+    records = driver.execute_query("""
+        UNWIND range(0,size($ids)-1) AS rank
+        MATCH (s:Provision {id:$ids[rank]}) WHERE s.celex IN $codes
+        OPTIONAL MATCH (s)-[:CONTAINS]->(child:Paragraph)
+        WITH rank,s,coalesce(child,s) AS source
+        WHERE source.celex IN $codes
+        OPTIONAL MATCH (source)-[r:REFERENCES]->(t:Provision) WHERE t.celex IN $codes
+        WITH rank,s,source,collect(DISTINCT t) AS targets
+        UNWIND [source] + targets AS focus
+        OPTIONAL MATCH (focus)-[:CONTAINS]->(p:Paragraph)
+        WITH rank,s,source,focus,coalesce(p,focus) AS unit
+        WHERE unit.celex IN $codes AND unit.text IS NOT NULL
+        RETURN rank,unit.id AS node_id,unit.celex AS celex,unit.citation AS citation,
+               unit.text AS text,unit.provision_id AS provision_id,source.citation AS from_seed,
+               focus <> source AS via_reference,focus.celex <> source.celex AS external,
+               unit.position AS pos,focus.id AS focus_id, focus:Annex AS is_annex
+        ORDER BY rank, external DESC, via_reference, is_annex DESC, pos, node_id
+    """, ids=list(dict.fromkeys(seeds)), codes=codes).records
+    groups = {c: [] for c in codes}
+    seen = set()
+    counts = {}
+    for record in records:
+        row = dict(record)
+        key = row["focus_id"] if row["via_reference"] else row["rank"]
+        if row["node_id"] in seen or counts.get(key, 0) >= 4:
+            continue
+        seen.add(row["node_id"])
+        counts[key] = counts.get(key, 0) + 1
+        groups[row["celex"]].append(row)
+    return interleave(groups.values())[:max_units]
+
+
+def graph_retrieve(driver, query, scope=None, k_entry=3, max_units=10, vector_seeds=()):
+    regs = scope_regs(scope)
+    # "CRA Article 12" should not also seed AI Act Article 12 when comparing laws.
+    explicit_groups = []
+    for reg in regs:
+        text = query
+        for other in regs:
+            if other != reg:
+                names = "|".join(re.escape(a) for a in other.aliases)
+                text = re.sub(rf"\b(?:{names})[, ]+?(?:Article\s+\d+(?:\(\d+\))?|Annex\s+[IVXLCDM]+)\b",
+                              " ", text, flags=re.I)
+        explicit_groups.append(seeds_for(reg, text))
+    explicit = interleave(explicit_groups)
+    keywords = interleave([entry_nodes(driver, query, reg.celex, k_entry) for reg in regs])
+    return expand_from_seeds(driver, explicit + list(vector_seeds) + keywords, scope, max_units)
 
 
 if __name__ == "__main__":
-    query = " ".join(sys.argv[1:]) or "What makes an AI system high-risk?"
-    driver = GraphDatabase.driver(
-        os.environ["NEO4J_URI"],
-        auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
-    )
-    try:
-        driver.verify_connectivity()
-        ensure_fulltext_index(driver)
-        print(f"query: {query!r}")
-        print(f"lucene: {_lucene_clean(query)!r}\n")
-        print("entry nodes (full-text):")
-        for r in entry_nodes(driver, query, 3):
-            print(f"  [{r['score']:.2f}] {r['label']:<9} {r['id']:<10} {r['title'][:50]}")
+    from src.graph.build_graph import connect
 
-        print("\nassembled context (-> = pulled in via REFERENCES traversal):")
-        for u in graph_retrieve(driver, query):
-            arrow = f"  <- via {u['from_seed']}" if u["via_reference"] else ""
-            snippet = u["text"][:90].replace("\n", " ")
-            print(f"  {u['citation']:<16} {snippet}…{arrow}")
-    finally:
-        driver.close()
+    query, scope = query_args()
+    with connect() as driver:
+        ensure_fulltext_index(driver)
+        for u in graph_retrieve(driver, query, scope):
+            print(u["citation"], "via " + u["from_seed"] if u["via_reference"] else "", u["text"][:100])

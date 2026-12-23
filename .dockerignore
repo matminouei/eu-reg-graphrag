@@ -11,3 +11,13 @@ data/eval/results.json
 docs/
 *.md
 .gitignore
+.env.*
+.aws/
+.codex/
+.agents/
+data/qdrant_multi/
+data/eval/
+data/processed/*.json
+data/processed/*.jsonl
+data/processed/*.npy
+data/cache/sample_answers.json

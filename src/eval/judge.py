@@ -1,7 +1,7 @@
 """
 Module 6, task 6.3a — lightweight LLM-as-judge for answer quality.
 
-Scores each result (in data/eval/results.json) on two axes, 0.0–1.0:
+Scores each result (in data/eval/results_multi.json) on two axes, 0.0–1.0:
   - faithfulness: is every claim in the answer supported by the retrieved context?
   - correctness : does the answer match the key facts of the reference answer?
 
@@ -23,12 +23,12 @@ from src.config import JUDGE_MODEL, reasoning_kw
 
 load_dotenv()
 
-RESULTS_PATH = Path("data/eval/results.json")
+RESULTS_PATH = Path("data/eval/results_multi.json")
 CTX_CHARS = 4000  # cap context in the judge prompt to stay token-safe
 PARSE_ATTEMPTS = 2
 
 SYSTEM = (
-    "You are a strict evaluator of answers about the EU AI Act. Score two things, "
+    "You are a strict evaluator of answers about EU regulations. Score two things, "
     "each a number from 0.0 to 1.0:\n"
     "- faithfulness: is every factual claim in the ANSWER supported by the CONTEXT? "
     "1.0 = fully grounded, 0.0 = mostly unsupported/hallucinated.\n"

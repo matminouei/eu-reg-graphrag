@@ -1,14 +1,13 @@
 """
-EU AI Act GraphRAG — conversational demo UI (Streamlit).
+EU Regulations GraphRAG — conversational demo UI (Streamlit).
 
-A ChatGPT-style chat over the EU AI Act with a glass-box trace under every
+A ChatGPT-style chat over EU regulations with a glass-box trace under every
 answer: routing decision, what was retrieved (seeds, units, scores, traversal),
 the exact context sent to the LLM, and the token + latency cost of each stage.
 Follow-up questions are condensed into standalone questions (history-aware
 retrieval) so the conversation flows naturally.
 
-Public-demo guards: sample questions are served from a pre-computed cache (free,
-instant), live questions are rate limited (src/app/guard.py), and dependencies
+Public-demo guards: cached samples bypass live calls, live questions are rate limited (src/app/guard.py), and dependencies
 are health-checked once at startup (src/app/health.py).
 
 Run (from the repo root):  uv run streamlit run src/app/streamlit_app.py
@@ -24,14 +23,16 @@ import groq
 import streamlit as st
 
 from src.agent.agent import ask_traced, condense_query
-from src.app.cache import SAMPLE_QUERIES, load_cache, lookup
+from src.app.cache import cache_path, sample_queries, load_cache, lookup
+from src.regulations import enabled, load_registry
+from src.agent.scope import Clarification
 from src.app.guard import RateLimiter, client_ip
-from src.app.health import run_checks
+from src.app.health import ensure_index, run_checks
 from src.retrieval.embed import get_model
 
 REPO_URL = os.environ.get("REPO_URL", "https://github.com/shivananda-golle/eu-reg-graphrag")
 
-st.set_page_config(page_title="EU AI Act GraphRAG", page_icon="⚖️", layout="wide")
+st.set_page_config(page_title="EU Regulations GraphRAG", page_icon="⚖️", layout="wide")
 
 STRATEGIES = {
     "Auto (agent decides)": None,
@@ -45,11 +46,7 @@ STRATEGIES = {
 def _warm() -> dict:
     """Once per process: load the model, build the index if missing, health-check."""
     get_model()  # load the embedding model once, not per message
-    # Build the Qdrant index from the baked embeddings if it isn't there yet
-    # (fresh container). Cheap — seconds — and only runs once per boot.
-    from src.retrieval.index import COLLECTION, build_index, get_client
-    if not get_client().collection_exists(COLLECTION):
-        build_index()
+    ensure_index()
     return run_checks()
 
 
@@ -59,8 +56,8 @@ def _limiter() -> RateLimiter:
 
 
 @st.cache_resource
-def _sample_cache() -> dict:
-    return load_cache()
+def _sample_cache(scope) -> dict:
+    return load_cache(cache_path(scope))
 
 
 health = _warm()
@@ -85,6 +82,7 @@ def render_trace(tr: dict, condensed: str | None, cached: dict | None = None) ->
                f"{total_tokens:,} tokens · {retr['n']} retrieved units")
 
     with st.expander("🔍 Trace — how this answer was produced"):
+        st.caption("Scope: " + ", ".join(tr.get("scope", [])))
         if condensed:
             st.caption(f"↻ Retrieved as standalone question: *{condensed}*")
 
@@ -112,6 +110,17 @@ def render_trace(tr: dict, condensed: str | None, cached: dict | None = None) ->
 
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
+available = enabled()
+registry = load_registry()
+options = {registry[key].aliases[0]: (key,) for key in available}
+if len(available) > 1:
+    options["All regulations"] = available
+scope = options[st.sidebar.selectbox("Regulation", list(options))]
+if st.session_state.get("scope") != scope:
+    st.session_state.scope = scope
+    st.session_state.messages = []
+    st.session_state.pop("pending", None)
+
 st.sidebar.header("Retrieval strategy")
 choice = st.sidebar.radio("Pick one, or let the agent decide:", list(STRATEGIES))
 st.sidebar.caption("Force a strategy to compare them on the same question.")
@@ -131,10 +140,10 @@ if not health["graph"]["ok"]:
 st.sidebar.caption("Checked at startup.")
 
 # ── Header / banner ──────────────────────────────────────────────────────────
-st.markdown("### ⚖️ EU AI Act — GraphRAG Assistant")  # h3: fits a phone screen
+st.markdown("### ⚖️ EU Regulations — GraphRAG Assistant")  # h3: fits a phone screen
 st.markdown(
-    "Ask a compliance question about the **EU AI Act** (Regulation 2024/1689). An agent "
-    "retrieves from a **knowledge graph** of the regulation's cross-references plus "
+    "Ask a compliance question about the selected regulations. An agent "
+    "retrieves from a **knowledge graph** of legal cross-references plus "
     "**semantic search**, then answers with **article-level citations** — every step is "
     f"shown in the trace. [Source code on GitHub]({REPO_URL})"
 )
@@ -145,8 +154,8 @@ if "messages" not in st.session_state:
 
 # ── Sample questions (main view, so they're visible on phones) ────────────────
 if not st.session_state.messages and "pending" not in st.session_state:
-    st.markdown("**Try a sample question** (instant):")
-    for i, q in enumerate(SAMPLE_QUERIES):
+    st.markdown("**Try a sample question**:")
+    for i, q in enumerate(sample_queries(scope)):
         if st.button(q, key=f"sample_{i}", width="stretch"):
             st.session_state.pending = q
             st.rerun()
@@ -159,7 +168,7 @@ for msg in st.session_state.messages:
             render_trace(msg["trace"], msg.get("condensed"), msg.get("cached"))
 
 # ── New turn ─────────────────────────────────────────────────────────────────
-prompt = st.chat_input("Ask about the EU AI Act…") or st.session_state.pop("pending", None)
+prompt = st.chat_input("Ask about the selected regulations…") or st.session_state.pop("pending", None)
 if prompt:
     strategy = STRATEGIES[choice]
     st.session_state.messages.append({"role": "user", "content": prompt})
@@ -168,7 +177,8 @@ if prompt:
 
     with st.chat_message("assistant"):
         # 1) Sample questions: served from the cache — no LLM call, no rate limit.
-        if hit := lookup(_sample_cache(), prompt, strategy):
+        first_turn = len(st.session_state.messages) == 1
+        if first_turn and (hit := lookup(_sample_cache(scope), prompt, strategy, scope)):
             cached = {k: hit[k] for k in ("strategy", "generated_at", "gen_model")}
             st.markdown(hit["answer"])
             render_trace(hit["trace"], None, cached)
@@ -188,13 +198,16 @@ if prompt:
         # 3) Live answer.
         with st.spinner("Routing, retrieving, generating…"):
             history = [(m["role"], m["content"]) for m in st.session_state.messages[:-1]]
-            standalone = condense_query(history, prompt)
             try:
-                result = ask_traced(standalone, strategy)
+                standalone = condense_query(history, prompt)
+                result = ask_traced(standalone, strategy, scope)
+            except Clarification as error:
+                result = None
+                st.info(str(error))
             except groq.RateLimitError:
                 result = None
                 error = ("The demo's free LLM quota is used up for the moment (Groq rate "
-                         "limit). Please try again in a minute — sample questions still work.")
+                         "limit). Please try again in a minute — cached samples may still work.")
             except groq.APIError as e:
                 result = None
                 error = "The language model service is unavailable right now. Please try again shortly."

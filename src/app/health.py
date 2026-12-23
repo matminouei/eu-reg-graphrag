@@ -20,27 +20,39 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-EXPECTED_CHUNKS = 1022
-EXPECTED_ARTICLES = 113
+def _vector_index():
+    from src.regulations import scope_regs
+    from src.retrieval.artifacts import load_artifacts
+    from src.retrieval.index import get_client, current
+
+    status = []
+    for reg in scope_regs():
+        _, _, meta = load_artifacts(reg)
+        if not current(get_client(), reg, meta):
+            raise RuntimeError(f"{reg.slug}: stale or missing vector index")
+        status.append(f"{reg.slug} {meta['count']} chunks")
+    return ", ".join(status)
 
 
-def _vector_index() -> str:
-    from src.retrieval.index import COLLECTION, get_client
-    client = get_client()
-    if not client.collection_exists(COLLECTION):
-        raise RuntimeError("collection missing")
-    n = client.count(COLLECTION).count
-    if n != EXPECTED_CHUNKS:
-        raise RuntimeError(f"{n} points, expected {EXPECTED_CHUNKS}")
-    return f"{n} chunks"
-
-
-def _knowledge_graph() -> str:
+def _knowledge_graph():
     from src.agent.agent import get_driver
-    n = get_driver().execute_query("MATCH (a:Article) RETURN count(a) AS n").records[0]["n"]
-    if n != EXPECTED_ARTICLES:
-        raise RuntimeError(f"{n} articles, expected {EXPECTED_ARTICLES}")
-    return f"{n} articles"
+    return check_graph(get_driver())
+
+
+def check_graph(driver, scope=None):
+    from src.regulations import scope_regs
+    from src.retrieval.artifacts import digest, read_document
+
+    status = []
+    for reg in scope_regs(scope):
+        n = driver.execute_query("""
+            MATCH (d:Document {celex:$c,version:$v})-[:CONTAINS]->(a:Article {celex:$c})
+            RETURN count(a) AS n
+        """, c=reg.celex, v=digest(reg.output)).records[0]["n"]
+        if n != len(read_document(reg)["articles"]):
+            raise RuntimeError(f"{reg.slug}: stale or missing graph")
+        status.append(f"{reg.slug} {n} articles")
+    return ", ".join(status)
 
 
 def _llm() -> str:
@@ -90,10 +102,8 @@ def healthy(report: dict) -> bool:
 
 
 def ensure_index() -> None:
-    from src.retrieval.index import COLLECTION, build_index, get_client
-    if not get_client().collection_exists(COLLECTION):
-        print("[health] vector index missing — building from cached embeddings", flush=True)
-        build_index()
+    from src.retrieval.index import build_index
+    build_index(only_missing=True)
 
 
 if __name__ == "__main__":

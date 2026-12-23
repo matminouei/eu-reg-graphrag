@@ -1,19 +1,14 @@
-"""
-Module 1 probe — are the AI Act's internal cross-references hyperlinked,
-or are they plain prose we must extract ourselves in Module 2?
-
-Run:  uv run python src/ingestion/inspect_refs.py
-"""
+"""Inspect refs in a registered EUR-Lex export."""
 
 import re
 from collections import Counter
-from pathlib import Path
 
-from bs4 import BeautifulSoup
+if __package__:
+    from .inspection import inspect_source
+else:
+    from inspection import inspect_source
 
-soup = BeautifulSoup(
-    Path("data/raw/ai_act_32024R1689.html").read_text(encoding="utf-8"), "lxml"
-)
+soup, args = inspect_source()
 
 internal = [a for a in soup.find_all("a", href=True) if a["href"].startswith("#")]
 

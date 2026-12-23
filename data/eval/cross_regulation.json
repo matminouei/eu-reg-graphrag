@@ -1,0 +1,18 @@
+[
+  {
+    "id": "cra-ai-accuracy",
+    "category": "cross_regulation",
+    "scope": ["ai_act", "cra"],
+    "question": "Which AI Act article on accuracy and robustness does CRA Article 12(1) reference?",
+    "expected": ["32024R2847:article:art_12", "32024R1689:article:art_15"],
+    "reference_answer": "CRA Article 12(1) refers to Article 15 of the AI Act."
+  },
+  {
+    "id": "cra-ai-sandbox",
+    "category": "cross_regulation",
+    "scope": ["ai_act", "cra"],
+    "question": "Which AI Act provision on sandboxes does CRA Article 12(4) refer to?",
+    "expected": ["32024R2847:article:art_12", "32024R1689:article:art_57"],
+    "reference_answer": "CRA Article 12(4) refers to Article 57 of the AI Act."
+  }
+]

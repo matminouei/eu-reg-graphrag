@@ -8,7 +8,7 @@ Module 4's graph retrieval will be measured against.
 Run:  uv run python -m src.retrieval.rag "your question"
 """
 
-import sys
+from src.regulations import query_args
 import time
 
 from dotenv import load_dotenv
@@ -23,9 +23,9 @@ MAX_CHARS = 2000  # cap each chunk so one huge paragraph can't dominate the prom
 
 SYSTEM = (
     "You are a compliance assistant for EU regulation. Answer the question using "
-    "ONLY the provided context excerpts from the EU AI Act. Cite the source of "
-    "each claim inline using its label, e.g. (Article 6(1)), (Annex III), "
-    "(Recital 52). If the answer is not in the context, say exactly: 'Not found "
+    "ONLY the provided context excerpts from the selected EU regulations. Preserve each law name and provision label exactly. Distinguish evidence from different laws. Cite the source of "
+    "each claim inline using its label, e.g. (AI Act, Article 6(1)), (CRA, Annex III), "
+    "(AI Act, Recital 52). If the answer is not in the context, say exactly: 'Not found "
     "in the provided context.' Never invent articles, numbers, or obligations."
 )
 
@@ -58,8 +58,8 @@ def generate_answer(query: str, passages: list[dict]) -> str:
     return generate_with_meta(query, passages)[0]
 
 
-def answer(query: str, k: int = 5) -> tuple[str, list]:
-    hits = search(query, k)
+def answer(query: str, k: int = 5, scope=None) -> tuple[str, list]:
+    hits = search(query, k, scope)
     passages = [
         {"citation": h.payload["citation"], "text": h.payload["text"]} for h in hits
     ]
@@ -67,8 +67,8 @@ def answer(query: str, k: int = 5) -> tuple[str, list]:
 
 
 if __name__ == "__main__":
-    query = " ".join(sys.argv[1:]) or "What makes an AI system high-risk?"
-    ans, hits = answer(query)
+    query, scope = query_args()
+    ans, hits = answer(query, scope=scope)
 
     print(f"Q: {query}\n")
     print("ANSWER:")

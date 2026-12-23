@@ -1,128 +1,57 @@
-"""
-Module 2, task 2.2 — load the structural skeleton into Neo4j.
+"""Write one document with typed identities in a single transaction."""
 
-Reads data/processed/ai_act.json and creates the nodes (Document, Recital,
-Article, Paragraph, Annex) and the CONTAINS hierarchy. No REFERENCES edges yet
-(that's 2.3/2.4). Everything is MERGE-based on the node key, so re-running is
-idempotent. Batched with UNWIND: one query per node-type, not per node.
-
-Run:  uv run python src/graph/load_structure.py
-"""
-
-import json
-import os
-from pathlib import Path
-
-from dotenv import load_dotenv
-from neo4j import GraphDatabase
-
-load_dotenv()
-
-JSON_PATH = Path("data/processed/ai_act.json")
+from src.identifiers import node_id
 
 
-def load_structure(driver, doc: dict) -> None:
-    with driver.session() as session:
-        celex = doc["celex"]
+def structure(doc, reg):
+    if doc["celex"] != reg.celex:
+        raise ValueError("Wrong document for registry entry")
+    groups = {label: [] for label in ("Article", "Paragraph", "Recital", "Annex")}
 
-        # 1. Document root.
-        session.run(
-            "MERGE (d:Document {celex:$celex}) "
-            "SET d.title=$title, d.source_url=$url",
-            celex=celex, title=doc["title"], url=doc["source_url"],
-        )
+    def add(kind, anchor, citation, **properties):
+        uid = node_id(reg.celex, kind.lower(), anchor)
+        groups[kind].append(dict(id=uid, local_id=anchor, celex=reg.celex,
+                                  citation=f"{reg.aliases[0]}, {citation}",
+                                  provision_id=uid, **properties))
+        return uid
 
-        # 2. Recitals — synthesize id 'rct_<n>'; Document-CONTAINS->Recital.
-        recitals = [
-            {"id": f"rct_{r['number']}", "number": r["number"], "text": r["text"]}
-            for r in doc["recitals"]
-        ]
-        session.run(
-            """
-            MATCH (d:Document {celex:$celex})
-            UNWIND $rows AS row
-              MERGE (n:Recital {id: row.id})
-                SET n.number = row.number, n.text = row.text
-              MERGE (d)-[:CONTAINS]->(n)
-            """,
-            celex=celex, rows=recitals,
-        )
-
-        # 3. Annexes — Document-CONTAINS->Annex.
-        annexes = [
-            {"id": a["id"], "roman": a["roman"], "title": a["title"], "text": a["text"]}
-            for a in doc["annexes"]
-        ]
-        session.run(
-            """
-            MATCH (d:Document {celex:$celex})
-            UNWIND $rows AS row
-              MERGE (n:Annex {id: row.id})
-                SET n.roman = row.roman, n.title = row.title, n.text = row.text
-              MERGE (d)-[:CONTAINS]->(n)
-            """,
-            celex=celex, rows=annexes,
-        )
-
-        # 4. Articles — Document-CONTAINS->Article.
-        articles = [
-            {"id": a["id"], "number": a["number"], "title": a["title"], "label": a["label"]}
-            for a in doc["articles"]
-        ]
-        session.run(
-            """
-            MATCH (d:Document {celex:$celex})
-            UNWIND $rows AS row
-              MERGE (n:Article {id: row.id})
-                SET n.number = row.number, n.title = row.title, n.label = row.label
-              MERGE (d)-[:CONTAINS]->(n)
-            """,
-            celex=celex, rows=articles,
-        )
-
-        # 5. Paragraphs — Article-CONTAINS->Paragraph.
-        paragraphs = [
-            {"id": p["para_id"], "art_id": a["id"], "number": p["number"], "text": p["text"]}
-            for a in doc["articles"]
-            for p in a["paragraphs"]
-        ]
-        session.run(
-            """
-            UNWIND $rows AS row
-              MATCH (a:Article {id: row.art_id})
-              MERGE (n:Paragraph {id: row.id})
-                SET n.number = row.number, n.text = row.text
-              MERGE (a)-[:CONTAINS]->(n)
-            """,
-            rows=paragraphs,
-        )
+    for a in doc["articles"]:
+        parent = add("Article", a["id"], a["label"], number=a["number"],
+                     title=a["title"], label=a["label"])
+        for order, p in enumerate(a["paragraphs"]):
+            suffix = f"({p['number']})" if p["number"] else ""
+            add("Paragraph", p["para_id"], a["label"] + suffix, number=p["number"],
+                text=p["text"], position=order, article=a["number"])
+            groups["Paragraph"][-1]["provision_id"] = parent
+    for r in doc["recitals"]:
+        add("Recital", f"rct_{r['number']}", f"Recital {r['number']}", number=r["number"], text=r["text"])
+    for a in doc["annexes"]:
+        add("Annex", a["id"], f"Annex {a['roman']}", roman=a["roman"], title=a["title"], text=a["text"])
+    return groups
 
 
-def report(driver) -> None:
-    with driver.session() as session:
-        print("\nnode counts:")
-        for label, expected in [("Document", 1), ("Recital", 180), ("Article", 113),
-                                ("Paragraph", 519), ("Annex", 13)]:
-            n = session.run(f"MATCH (n:{label}) RETURN count(n) AS c").single()["c"]
-            flag = "" if n == expected else f"  <-- expected {expected}"
-            print(f"  {label:<10} {n:>4}{flag}")
-
-        rels = session.run(
-            "MATCH ()-[r:CONTAINS]->() RETURN count(r) AS c"
-        ).single()["c"]
-        print(f"\nCONTAINS edges: {rels}  (expected 825)")
-
-
-if __name__ == "__main__":
-    doc = json.loads(JSON_PATH.read_text(encoding="utf-8"))
-    driver = GraphDatabase.driver(
-        os.environ["NEO4J_URI"],
-        auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
-    )
-    try:
-        driver.verify_connectivity()
-        print("connected; loading structure...")
-        load_structure(driver, doc)
-        report(driver)
-    finally:
-        driver.close()
+def load_structure(tx, doc, reg, version):
+    groups = structure(doc, reg)
+    ids = [row["id"] for rows in groups.values() for row in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate graph identifier")
+    tx.run("""
+        MERGE (d:Document {celex:$celex})
+        SET d.title=$title, d.source_url=$url, d.version=$version, d.schema_version=2
+    """, celex=reg.celex, title=reg.title, url=reg.source_url, version=version).consume()
+    # Restrict stale-node removal to our own labelled nodes of this document.
+    tx.run("""
+        MATCH (n:Provision {celex:$celex}) WHERE NOT n.id IN $ids DETACH DELETE n
+    """, celex=reg.celex, ids=ids).consume()
+    for label, rows in groups.items():
+        parent = ("(parent:Article {id:row.provision_id})" if label == "Paragraph"
+                  else "(parent:Document {celex:row.celex})")
+        result = tx.run(f"""
+            UNWIND $rows AS row MATCH {parent}
+            MERGE (n:{label}:Provision {{id:row.id}})
+            SET n += row
+            MERGE (parent)-[:CONTAINS]->(n)
+            RETURN count(n) AS total
+        """, rows=rows).single()
+        if result["total"] != len(rows):
+            raise ValueError(f"{label} parent mismatch")

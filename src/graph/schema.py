@@ -18,6 +18,7 @@ load_dotenv()
 # (label, key property) — Document is keyed by celex, everything else by id.
 CONSTRAINTS = [
     ("Document", "celex"),
+    ("Provision", "id"),
     ("Recital", "id"),
     ("Article", "id"),
     ("Paragraph", "id"),

@@ -15,37 +15,34 @@ MESSAGE="${1:-Deploy $(git rev-parse --short HEAD)}"
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
-for f in data/processed/ai_act.json data/processed/ai_act_chunks.jsonl \
-         data/processed/embeddings.npy data/cache/sample_answers.json; do
-  [[ -f "$f" ]] || { echo "missing $f — build the data layer / seed the cache first" >&2; exit 1; }
-done
-
+REGULATIONS="${REGULATIONS:-ai_act}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 cp Dockerfile .dockerignore pyproject.toml uv.lock "$STAGE/"
 cp -r src "$STAGE/src"
 find "$STAGE/src" -name "__pycache__" -type d -prune -exec rm -rf {} +
-mkdir -p "$STAGE/data/processed" "$STAGE/data/cache"
-cp data/processed/ai_act.json data/processed/ai_act_chunks.jsonl \
-   data/processed/embeddings.npy "$STAGE/data/processed/"
-cp data/cache/sample_answers.json "$STAGE/data/cache/"
+mkdir -p "$STAGE/scripts"
+cp scripts/package_data.py "$STAGE/scripts/"
+cp -r regulations "$STAGE/"
+python3 scripts/package_data.py "$STAGE" --regulation "$REGULATIONS"
+sed -i "s/^ARG REGULATIONS=ai_act$/ARG REGULATIONS=$REGULATIONS/" "$STAGE/Dockerfile"
 
 cat > "$STAGE/README.md" <<'EOF'
 ---
-title: EU AI Act GraphRAG
+title: EU Regulations GraphRAG
 emoji: ⚖️
 colorFrom: blue
 colorTo: indigo
 sdk: docker
 app_port: 7860
 pinned: false
-short_description: GraphRAG compliance assistant for the EU AI Act
+short_description: GraphRAG compliance assistant for EU regulations
 ---
 
-# EU AI Act — GraphRAG Assistant
+# EU Regulations — GraphRAG Assistant
 
-Ask compliance questions about the EU AI Act and get answers with article-level
+Ask compliance questions about EU regulations and get answers with article-level
 citations. An agent routes each question to vector search, knowledge-graph traversal
 (Neo4j), or both, and the UI shows the full trace of every step.
 

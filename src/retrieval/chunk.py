@@ -1,5 +1,5 @@
 """
-Module 3, task 3.1 — chunk the structured AI Act into retrieval units.
+Split a registered regulation into scoped retrieval passages.
 
 Granularity = the natural legal unit:
   - article paragraph -> one chunk (points stay inline)
@@ -14,10 +14,6 @@ Run:  uv run python -m src.retrieval.chunk
 """
 
 import json
-from pathlib import Path
-
-JSON_PATH = Path("data/processed/ai_act.json")
-OUT_PATH = Path("data/processed/ai_act_chunks.jsonl")
 
 # Paragraphs longer than this (chars) risk truncation at BGE's 512-token limit,
 # so if they have points we split them into one chunk per point. ~1500 chars is
@@ -36,6 +32,7 @@ def _lead(text: str, points: list[dict]) -> str:
 
 
 def build_chunks(doc: dict) -> list[dict]:
+    """Historical passage layout for regression tests and the article/recital pass."""
     celex, url = doc["celex"], doc["source_url"]
     base = {"celex": celex, "source_url": url}
     chunks = []
@@ -112,27 +109,94 @@ def build_chunks(doc: dict) -> list[dict]:
     return chunks
 
 
+def split_text(text, tokenizer, prefix=""):
+    """Keep entire passages within the encoder and generation budgets."""
+    remaining = text.strip()
+    while remaining:
+        end = min(len(remaining), 2000 - len(prefix))
+        while True:
+            encoded = tokenizer.encode(prefix + remaining[:end])
+            if not encoded.overflowing and len(encoded.ids) <= 510:
+                break
+            end = end * 3 // 4
+            if end < 1:
+                raise ValueError("Passage prefix exceeds token budget")
+        if end < len(remaining):
+            for boundary in ("\n", ". ", " "):
+                pos = remaining.rfind(boundary, end // 2, end)
+                if pos >= 0:
+                    end = pos + len(boundary)
+                    break
+        yield prefix + remaining[:end].strip()
+        remaining = remaining[end:].lstrip()
+
+
+def scoped_chunks(doc, reg, tokenizer):
+    """Reuse paragraph/recital extraction and recover annex hierarchy from ordered blocks."""
+    from src.identifiers import node_id, provision
+
+    def emit(row, anchor, kind, suffix="", prefix=""):
+        nid = node_id(reg.celex, kind, anchor)
+        parts = list(split_text(row["text"], tokenizer, prefix))
+        for i, body in enumerate(parts, 1):
+            segment = f":segment_{i}" if len(parts) > 1 else ""
+            yield {**row, "text": body, "celex": reg.celex, "source_url": reg.source_url,
+                   "regulation": reg.slug, "node_id": nid, "chunk_id": nid + suffix + segment,
+                   "provision_id": provision(reg.celex, row.get("article"), row.get("annex")) or nid,
+                   "citation": f"{reg.aliases[0]}, {row['citation']}"}
+
+    for row in build_chunks({**doc, "annexes": []}):
+        kind = "recital" if row["node_type"] == "recital" else "paragraph"
+        yield from emit(row, row["node_id"], kind, row["chunk_id"][len(row["node_id"]):])
+
+    for annex in doc["annexes"]:
+        heading = ""
+        intro = ""
+        for i, block in enumerate(annex["blocks"]):
+            if block["kind"] == "heading":
+                heading, intro = block["text"], ""
+                continue
+            lines = [block["text"]]
+            if block["kind"] == "table" and not block["data_table"]:
+                lines = [" ".join(v for v in cells if v) for cells in block["rows"]] or lines
+            for j, line in enumerate(lines):
+                if not line.strip():
+                    continue
+                label = ""
+                if block["kind"] == "table" and not block["data_table"] and block["rows"]:
+                    label = next((v for v in block["rows"][j] if v), "")
+                    if len(label) > 30:
+                        label = ""
+                citation = ", ".join(filter(None, [f"Annex {annex['roman']}", heading, label]))
+                prefix = " ".join(filter(None, [annex["title"], heading, intro]))[:450] + " "
+                row = {"node_type": "annex_item", "citation": citation, "annex": annex["roman"],
+                       "section": heading, "annex_title": annex["title"], "text": line}
+                yield from emit(row, annex["id"], "annex", f":block_{i}:row_{j}", prefix)
+            if block["kind"] == "prose":
+                intro = block["text"][:180]
+
+
+def write_chunks(reg):
+    from src.retrieval.artifacts import VERSION, digest, read_document
+    from src.retrieval.embed import get_model
+
+    doc = read_document(reg)
+    tokenizer = get_model().model.tokenizer
+    rows = list(scoped_chunks(doc, reg, tokenizer))
+    if not rows or len({r["chunk_id"] for r in rows}) != len(rows):
+        raise ValueError("Empty or duplicate chunks")
+    out = reg.output.parent / "chunks.jsonl"
+    out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    meta = {"document": digest(reg.output), "chunks": digest(out), "version": VERSION}
+    (out.parent / "chunks.meta.json").write_text(json.dumps(meta))
+    print(f"{len(rows)} chunks -> {out}")
+
+
 if __name__ == "__main__":
-    doc = json.loads(JSON_PATH.read_text(encoding="utf-8"))
-    chunks = build_chunks(doc)
+    import argparse
+    from src.regulations import cli_scope, scope_arg, scope_regs
 
-    OUT_PATH.write_text(
-        "\n".join(json.dumps(c, ensure_ascii=False) for c in chunks), encoding="utf-8"
-    )
-
-    by_type: dict[str, int] = {}
-    lengths = []
-    for c in chunks:
-        by_type[c["node_type"]] = by_type.get(c["node_type"], 0) + 1
-        lengths.append(len(c["text"]))
-
-    print(f"chunks: {len(chunks)}  ->  {OUT_PATH}")
-    print("by type:", by_type)
-    print(f"text length chars: min={min(lengths)} max={max(lengths)} "
-          f"avg={sum(lengths) // len(lengths)}")
-
-    longest = max(chunks, key=lambda c: len(c["text"]))
-    print(f"\nlongest chunk: {longest['citation']} ({len(longest['text'])} chars) "
-          f"[{longest['node_type']}]")
-    print("\nsample chunk:")
-    print(json.dumps({**chunks[0], "text": chunks[0]["text"][:90] + "…"}, indent=2, ensure_ascii=False))
+    parser = argparse.ArgumentParser()
+    scope_arg(parser)
+    for reg in scope_regs(cli_scope(parser.parse_args())):
+        write_chunks(reg)

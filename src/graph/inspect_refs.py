@@ -1,17 +1,22 @@
 """
-Module 2, task 2.3 — measure how cross-references appear in the AI Act text,
+Module 2, task 2.3 — measure how cross-references appear in the selected regulation,
 before writing the extractor. We scan the clean JSON (article paragraphs +
 annex text) and count the real patterns and traps.
 
-Run:  uv run python src/graph/inspect_refs.py
+Run:  uv run python -m src.graph.inspect_refs
 """
 
+import argparse
 import json
 import re
 from collections import Counter
-from pathlib import Path
 
-doc = json.loads(Path("data/processed/ai_act.json").read_text(encoding="utf-8"))
+from src.regulations import load_registry
+
+registry = load_registry()
+parser = argparse.ArgumentParser()
+parser.add_argument("--regulation", choices=registry, default="ai_act")
+doc = json.loads(registry[parser.parse_args().regulation].output.read_text(encoding="utf-8"))
 
 # Build (source_id, text) units from every paragraph and annex.
 units = []
@@ -41,7 +46,7 @@ def n(p):
 
 print("=== raw counts across all paragraph + annex text ===")
 print(f"  'Article N'          : {n(ART)}")
-print(f"    of which EXTERNAL   : {n(ART_EXTERNAL)}   <- 'Article N of Directive/Regulation ...' (exclude!)")
+print(f"    of which EXTERNAL   : {n(ART_EXTERNAL)}   <- 'Article N of Directive/Regulation ...' (resolve separately)")
 print(f"  'Article N(p)'        : {n(ART_PARA)}")
 print(f"  'Articles N to M'     : {n(ART_RANGE)}   <- ranges, expand to each number")
 print(f"  'Annex <roman>'       : {n(ANNEX)}")
@@ -49,7 +54,7 @@ print(f"  'point (x)'           : {n(POINT)}")
 print(f"  'paragraph N'         : {n(PARA_REF)}")
 print(f"  'this Regulation'     : {n(THIS_REG)}")
 
-print("\n=== sample EXTERNAL references (must be excluded) ===")
+print("\n=== sample EXTERNAL references (resolve separately) ===")
 for m in list(ART_EXTERNAL.finditer(blob))[:6]:
     print("   ", repr(blob[m.start():m.start() + 60]))
 

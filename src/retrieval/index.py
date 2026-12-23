@@ -1,94 +1,81 @@
-"""
-Module 3, task 3.3 — build the Qdrant vector index.
+"""Update one corpus at a time in the shared, separately stored Qdrant index."""
 
-Embeds all chunks and stores each as a point: a 384-dim vector + the chunk's
-metadata as payload. Qdrant runs in local/embedded mode (file-persisted under
-data/qdrant, no server) — the same client API as Qdrant Cloud, so the AWS
-deploy later is a one-line endpoint swap.
-
-Qdrant point ids must be int/UUID, so we use an enumerated int id and keep the
-real chunk_id in the payload. Distance = cosine (vectors are normalized).
-
-Run:  uv run python -m src.retrieval.index
-"""
-
+import argparse
 import atexit
-import json
+import os
 import threading
-from pathlib import Path
 
-import numpy as np
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 
-from src.retrieval.embed import embed_passages
+from src.identifiers import point_id
+from src.regulations import cli_scope, scope_arg, scope_regs
+from src.retrieval.artifacts import DIM, load_artifacts
 
-QDRANT_PATH = "data/qdrant"
-COLLECTION = "ai_act"
-DIM = 384
-CHUNKS_PATH = Path("data/processed/ai_act_chunks.jsonl")
-EMB_PATH = Path("data/processed/embeddings.npy")
-
-_client: QdrantClient | None = None
-_client_lock = threading.Lock()
+COLLECTION = "eu_regulations"
+_client = None
+_lock = threading.Lock()
 
 
-def get_client() -> QdrantClient:
-    """One process-wide Qdrant client. Embedded (path) mode holds an exclusive
-    lock on the storage folder, so opening a client per query breaks as soon as
-    two requests overlap (e.g. two users of the web app). All callers share this."""
+def get_client():
     global _client
-    if _client is None:
-        with _client_lock:  # concurrent first calls must not open two clients
-            if _client is None:
-                _client = QdrantClient(path=QDRANT_PATH)
-                atexit.register(_client.close)  # release the lock before interpreter teardown
+    with _lock:
+        if _client is None:
+            _client = QdrantClient(path=os.getenv("QDRANT_PATH", "data/qdrant_multi"))
+            atexit.register(_client.close)
     return _client
 
 
-def load_chunks() -> list[dict]:
-    return [
-        json.loads(line)
-        for line in CHUNKS_PATH.read_text(encoding="utf-8").splitlines()
-    ]
+def where(**fields):
+    return Filter(must=[FieldCondition(key=k, match=MatchValue(value=v)) for k, v in fields.items()])
 
 
-def build_index() -> None:
-    chunks = load_chunks()
+def version(meta):
+    return ":".join(meta[key] for key in ("document", "chunks", "vectors"))
 
-    # Reuse the checkpointed embeddings if they match the chunk count; otherwise
-    # embed now (slow). Decoupling keeps the Qdrant upsert a seconds-long step.
-    if EMB_PATH.exists() and (emb := np.load(EMB_PATH)).shape[0] == len(chunks):
-        print(f"using cached embeddings {emb.shape} from {EMB_PATH}")
-        vectors = list(emb)
-    else:
-        print(f"embedding {len(chunks)} chunks (no usable cache)...")
-        vectors = embed_passages([c["text"] for c in chunks])
 
-    client = get_client()
-    if client.collection_exists(COLLECTION):
-        client.delete_collection(COLLECTION)          # idempotent rebuild
-    client.create_collection(
-        COLLECTION,
-        vectors_config=VectorParams(size=DIM, distance=Distance.COSINE),
-    )
+def current(client, reg, meta):
+    if not client.collection_exists(COLLECTION):
+        return False
+    total = client.count(COLLECTION, count_filter=where(celex=reg.celex)).count
+    matching = client.count(COLLECTION, count_filter=where(celex=reg.celex, version=version(meta))).count
+    return total == matching == meta["count"]
 
-    points = [
-        PointStruct(id=i, vector=vec.tolist(), payload=chunk)
-        for i, (chunk, vec) in enumerate(zip(chunks, vectors))
-    ]
-    client.upsert(COLLECTION, points=points)
 
-    stored = client.count(COLLECTION).count
-    print(f"upserted {len(points)} -> collection '{COLLECTION}' now holds {stored}")
-    assert stored == len(chunks), f"count mismatch: {stored} != {len(chunks)}"
-
-    # Peek at one stored point to confirm vector + payload landed together.
-    sample = client.scroll(COLLECTION, limit=1, with_payload=True, with_vectors=True)[0][0]
-    print(f"\nsample point id={sample.id}  vector_dim={len(sample.vector)}")
-    print(f"  payload citation: {sample.payload.get('citation')}")
-    print(f"  payload node_id : {sample.payload.get('node_id')}")
+def build_index(scope=None, *, only_missing=False, client=None):
+    client = client or get_client()
+    for reg in scope_regs(scope):
+        rows, vectors, meta = load_artifacts(reg)
+        if only_missing and current(client, reg, meta):
+            continue
+        if not client.collection_exists(COLLECTION):
+            client.create_collection(COLLECTION, vectors_config=VectorParams(size=DIM, distance=Distance.COSINE))
+        points = [PointStruct(id=point_id(r["chunk_id"]), vector=v.tolist(),
+                              payload={**r, "version": version(meta)})
+                  for r, v in zip(rows, vectors, strict=True)]
+        ids = {p.id for p in points}
+        if len(ids) != len(points) or any(not r["chunk_id"].startswith(reg.celex + ":") for r in rows):
+            raise ValueError("Invalid point identities")
+        client.upsert(COLLECTION, points=points, wait=True)
+        stored = client.retrieve(COLLECTION, ids=list(ids), with_payload=True)
+        if len(stored) != len(ids) or any(p.payload["version"] != version(meta) for p in stored):
+            raise RuntimeError("Failed to verify updated points")
+        stale = []
+        offset = None
+        while True:
+            batch, offset = client.scroll(COLLECTION, scroll_filter=where(celex=reg.celex),
+                                          limit=512, offset=offset, with_payload=False)
+            stale.extend(p.id for p in batch if p.id not in ids)
+            if offset is None:
+                break
+        if stale:
+            client.delete(COLLECTION, points_selector=stale, wait=True)
+        if not current(client, reg, meta):
+            raise RuntimeError(f"Index verification failed for {reg.slug}")
+        print(f"{reg.slug}: {len(ids)} verified points")
 
 
 if __name__ == "__main__":
-    build_index()
+    parser = argparse.ArgumentParser()
+    scope_arg(parser)
+    build_index(cli_scope(parser.parse_args()))

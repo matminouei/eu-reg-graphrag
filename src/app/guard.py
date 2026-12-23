@@ -72,10 +72,10 @@ class RateLimiter:
 
             checks = [
                 ("ip_day", ip_events, "You've reached today's question limit for this demo. "
-                                      "Try the sample questions — they're instant and unlimited."),
+                                      "Cached samples are exempt."),
                 ("ip_10min", ip_events, "You're asking quickly — please wait {wait} before your next question."),
-                ("global_day", self._global, "The demo has used today's free LLM budget. Sample "
-                                             "questions still work; live questions reset within {wait}."),
+                ("global_day", self._global, "The demo has used today's free LLM budget. Cached "
+                                             "samples are exempt. Try again in {wait}."),
                 ("global_min", self._global, "The demo is busy right now — please try again in {wait}."),
             ]
             for name, events, message in checks:

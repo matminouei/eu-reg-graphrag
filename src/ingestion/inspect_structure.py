@@ -1,23 +1,15 @@
-"""
-Module 1 — discover the structure of the EUR-Lex AI Act HTML.
-
-We never guess a site's markup. We measure it: which CSS classes mark
-articles, paragraphs, recitals, annexes? And are cross-references already
-hyperlinked (free graph edges)? Run this, read the output, and we write
-parsers against the REAL tags instead of assumptions.
-
-Run:  uv run python src/ingestion/inspect_structure.py
-"""
+"""Inspect structure in a registered EUR-Lex export."""
 
 from collections import Counter
-from pathlib import Path
 
-from bs4 import BeautifulSoup
+if __package__:
+    from .inspection import inspect_source
+else:
+    from inspection import inspect_source
 
-HTML_PATH = Path("data/raw/ai_act_32024R1689.html")
+from src.ingestion.eurlex_parser import norm
 
-# "lxml" is the fast C parser we installed; it builds the DOM tree from raw bytes.
-soup = BeautifulSoup(HTML_PATH.read_text(encoding="utf-8"), "lxml")
+soup, args = inspect_source(article=True)
 
 # 1. Basic shape of the document.
 print("=== document ===")
@@ -39,22 +31,17 @@ print(f"\n=== oj-ti-art elements: {len(art_titles)} ===")
 for el in art_titles[:5]:
     print("   ", el.name, "|", repr(el.get_text(" ", strip=True)))
 
-# 4. Show the full markup of ONE article (Article 6).
-#    .replace('\xa0',' ') normalises the non-breaking space that broke the
-#    exact-match earlier — a classic HTML parsing gotcha.
-def norm(s: str) -> str:
-    return s.replace("\xa0", " ").strip()
-
-art6 = next((el for el in art_titles if norm(el.get_text()) == "Article 6"), None)
-print("\n=== Article 6 subdivision ===")
-if art6:
-    sub = art6.find_parent(class_="eli-subdivision")
+# 4. Inspect the selected subdivision.
+heading = next((el for el in art_titles if norm(el.get_text()) == f"Article {args.article}"), None)
+print(f"\n=== Article {args.article} subdivision ===")
+if heading:
+    sub = heading.find_parent(class_="eli-subdivision")
     if sub:
         print("subdivision id:", sub.get("id"))
         print(sub.prettify()[:1400])
     else:
         print("(no eli-subdivision parent)")
-        print(art6.parent.prettify()[:900])
+        print(heading.parent.prettify()[:900])
 else:
     print("headings seen:", [norm(el.get_text()) for el in art_titles[:8]])
 

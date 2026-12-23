@@ -31,7 +31,7 @@ def get_model() -> TextEmbedding:
             if _model is None:
                 # threads = all cores: ONNX defaults can run single-threaded on CPU.
                 _model = TextEmbedding(
-                    model_name=MODEL_NAME, cache_dir=CACHE_DIR, threads=os.cpu_count()
+                    model_name=MODEL_NAME, cache_dir=CACHE_DIR, threads=min(os.cpu_count() or 1, 6)
                 )
     return _model
 
@@ -51,25 +51,15 @@ def cosine(a: np.ndarray, b: np.ndarray) -> float:
 
 
 if __name__ == "__main__":
-    chunks = {
-        c["chunk_id"]: c
-        for c in (
-            json.loads(l)
-            for l in Path("data/processed/ai_act_chunks.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-        )
-    }
+    import argparse
+    from src.regulations import cli_scope, scope_arg, scope_regs
 
-    qv = embed_query("What makes an AI system high-risk?")
-    print(f"query vector dim: {qv.shape[0]} (expected 384)\n")
-
-    # Sanity: a relevant chunk must score higher than an unrelated one.
-    relevant = chunks["006.001"]          # Article 6(1) — high-risk classification
-    unrelated = chunks["rct_180"]          # a late recital (procedural/closing)
-    rv, uv = embed_passages([relevant["text"], unrelated["text"]])
-
-    print("cosine similarity to query 'What makes an AI system high-risk?':")
-    print(f"  {relevant['citation']:<16} (relevant)  : {cosine(qv, rv):.3f}")
-    print(f"  {unrelated['citation']:<16} (unrelated) : {cosine(qv, uv):.3f}")
-    print("\nPASS" if cosine(qv, rv) > cosine(qv, uv) else "\nFAIL — relevant did not win")
+    parser = argparse.ArgumentParser()
+    scope_arg(parser)
+    for reg in scope_regs(cli_scope(parser.parse_args())):
+        path = reg.output.parent / "chunks.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        example = rows[0]
+        qv = embed_query(example["text"][:150])
+        for row, vector in zip([example, rows[-1]], embed_passages([example["text"], rows[-1]["text"]])):
+            print(row["citation"], cosine(qv, vector))

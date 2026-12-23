@@ -1,54 +1,41 @@
-"""
-Module 3, task 3.3a — embed all chunks to disk, RESUMABLY.
+"""Resume only checkpoints matching the ordered chunks, model, dimensions and version."""
 
-CPU embedding of the whole corpus takes ~13 min here, and a single run can get
-interrupted. So we embed in batches and save after each one: re-running picks
-up exactly where it left off (done = rows already saved). The slow part
-(embedding) is decoupled from the fast part (Qdrant upsert in index.py).
-
-Run (repeat until it prints DONE):  uv run python -m src.retrieval.embed_corpus
-"""
-
+import argparse
 import json
-from pathlib import Path
 
 import numpy as np
 
+from src.regulations import cli_scope, scope_arg, scope_regs
+from src.retrieval.artifacts import DIM, chunk_inputs, digest
 from src.retrieval.embed import embed_passages
 
-CHUNKS_PATH = Path("data/processed/ai_act_chunks.jsonl")
-EMB_PATH = Path("data/processed/embeddings.npy")
-BATCH = 32
 
-
-def main() -> None:
-    texts = [
-        json.loads(line)["text"]
-        for line in CHUNKS_PATH.read_text(encoding="utf-8").splitlines()
-    ]
-    total = len(texts)
-
-    if EMB_PATH.exists():
-        emb = np.load(EMB_PATH)
-        done = emb.shape[0]
-    else:
-        emb = np.empty((0, 384), dtype=np.float32)
-        done = 0
-
-    if done >= total:
-        print(f"DONE — {done}/{total} already embedded -> {EMB_PATH}")
-        return
-
-    print(f"resuming at {done}/{total}...", flush=True)
-    for start in range(done, total, BATCH):
-        batch = texts[start:start + BATCH]
-        vecs = np.array([v for v in embed_passages(batch)], dtype=np.float32)
-        emb = np.vstack([emb, vecs])
-        np.save(EMB_PATH, emb)               # checkpoint after every batch
-        print(f"  {emb.shape[0]}/{total}", flush=True)
-
-    print(f"DONE — embedded {emb.shape[0]}/{total} -> {EMB_PATH}")
+def embed_corpus(reg, batch=32):
+    rows, inputs = chunk_inputs(reg)
+    root = reg.output.parent
+    path = root / "embeddings.npy"
+    manifest = root / "manifest.json"
+    previous = json.loads(manifest.read_text()) if manifest.exists() else {}
+    emb = np.empty((0, DIM), dtype=np.float32)
+    if path.exists() and previous == {**inputs, "vectors": digest(path)}:
+        emb = np.load(path, allow_pickle=False)
+        if emb.shape[1:] != (DIM,) or len(emb) > len(rows):
+            raise ValueError("Invalid checkpoint")
+    for start in range(len(emb), len(rows), batch):
+        vectors = embed_passages([r["text"] for r in rows[start:start + batch]])
+        emb = np.vstack((emb, vectors))
+        tmp = path.with_suffix(".tmp.npy")
+        np.save(tmp, emb)
+        tmp.replace(path)
+        temp_meta = manifest.with_suffix(".tmp")
+        temp_meta.write_text(json.dumps({**inputs, "vectors": digest(path)}, indent=2))
+        temp_meta.replace(manifest)
+        print(f"{reg.slug}: {len(emb)}/{len(rows)}", flush=True)
+    print(f"DONE {path}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    scope_arg(parser)
+    for reg in scope_regs(cli_scope(parser.parse_args())):
+        embed_corpus(reg)

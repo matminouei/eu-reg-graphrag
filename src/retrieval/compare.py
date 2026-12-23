@@ -12,7 +12,7 @@ Run:  uv run python -m src.retrieval.compare "your question"
 """
 
 import os
-import sys
+from src.regulations import query_args
 
 from dotenv import load_dotenv
 from neo4j import GraphDatabase
@@ -24,14 +24,14 @@ from src.retrieval.rag import generate_answer
 load_dotenv()
 
 
-def graph_answer(query: str) -> tuple[str, list[dict]]:
+def graph_answer(query: str, scope=None) -> tuple[str, list[dict]]:
     driver = GraphDatabase.driver(
         os.environ["NEO4J_URI"],
         auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
     )
     try:
         ensure_fulltext_index(driver)
-        units = graph_retrieve(driver, query)
+        units = graph_retrieve(driver, query, scope)
     finally:
         driver.close()
     return generate_answer(query, units), units
@@ -42,15 +42,15 @@ def _cites(items, key) -> str:
 
 
 if __name__ == "__main__":
-    query = " ".join(sys.argv[1:]) or "What makes an AI system high-risk?"
+    query, scope = query_args()
     print(f"Q: {query}\n" + "=" * 70)
 
-    v_ans, v_hits = vector_answer(query)
+    v_ans, v_hits = vector_answer(query, scope=scope)
     print("\n--- VECTOR RAG ---")
     print("retrieved:", _cites(v_hits, lambda h: h.payload["citation"]))
     print(v_ans)
 
-    g_ans, g_units = graph_answer(query)
+    g_ans, g_units = graph_answer(query, scope=scope)
     print("\n--- GRAPH RAG ---")
     print("retrieved:", _cites(g_units, lambda u: u["citation"]))
     print(g_ans)

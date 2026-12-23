@@ -1,31 +1,14 @@
-"""
-Module 2, task 2.4 — extract cross-references from prose and load them as
-REFERENCES edges. This is the GraphRAG differentiator: the AI Act's references
-are plain text ("referred to in Annex III"), so we turn them into real edges.
+"""Extract scoped mentions, store unresolved targets and materialize graph edges.
 
-Design (from the 2.3 probe, src/graph/inspect_refs.py):
-  - source of an edge = the Paragraph (or Annex) whose text contains the ref.
-  - target = Article-level (art_N) or Annex (anx_<roman>); the exact "6(2)" is
-    preserved in the edge's `raw` property.
-  - EXCLUDE external refs ("Article N of Regulation/Directive/Decision").
-  - expand internal ranges ("Articles 8 to 15"); validate targets exist; MERGE
-    dedupes repeated mentions.
-
-Run:  uv run python src/graph/load_references.py
+The original single-document functions reproduce the historical benchmark only.
+Run python -m src.graph.build_graph to load the graph.
 """
 
 import json
-import os
 import re
 from collections import defaultdict
-from pathlib import Path
 
-from dotenv import load_dotenv
-from neo4j import GraphDatabase
-
-load_dotenv()
-
-JSON_PATH = Path("data/processed/ai_act.json")
+from src.identifiers import node_id
 
 # "of Regulation/Directive/Decision" right after the number => external, skip.
 _EXTERNAL = r"(\s+of\s+(?:Regulation|Directive|Decision))?"
@@ -90,54 +73,82 @@ def build_edges(doc: dict) -> dict:
     return groups
 
 
-def load_references(driver, groups: dict) -> None:
-    with driver.session() as session:
-        for (src_label, tgt_label), rows in groups.items():
-            session.run(
-                f"""
-                UNWIND $rows AS row
-                  MATCH (s:{src_label} {{id: row.source_id}})
-                  MATCH (t:{tgt_label} {{id: row.target_id}})
-                  MERGE (s)-[r:REFERENCES]->(t)
-                    SET r.raw = row.raw, r.kind = row.kind
-                """,
-                rows=rows,
-            )
-            print(f"  {src_label} -> {tgt_label}: {len(rows)} ref mentions")
+# The original extract_refs/build_edges above reproduce the single-law benchmark.
+# The production loader retains mentions even when the target has not been loaded.
+_ARTICLE = r"\d+(?:\(\d+\))?(?:,\s*points?\s*\([a-z]+\))?"
+_SEPARATOR = r"(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or|to)\s+)"
+_REFERENCE = re.compile(
+    rf"\b(?:Articles?\s+(?P<articles>{_ARTICLE}(?:{_SEPARATOR}{_ARTICLE})*)"
+    rf"|Annex(?:es)?\s+(?P<annexes>[IVXLCDM]+\b(?:{_SEPARATOR}[IVXLCDM]+\b)*))"
+    r"(?P<external>\s+(?:of|to)\s+(?:(?:that|the|Delegated|Implementing)\s+)*"
+    r"(?:Regulation|Directive|Decision)\b(?:\s+\(\w+\))?(?:\s+No)?(?:\s+\d+/\d+)?)?"
+)
+_EU = re.compile(r"Regulation \(EU\) (\d{4})/(\d+)\b")
 
 
-def report(driver) -> None:
-    with driver.session() as session:
-        total = session.run("MATCH ()-[r:REFERENCES]->() RETURN count(r) AS c").single()["c"]
-        print(f"\nREFERENCES edges (deduped): {total}")
+def mentions(text, celex, own=None):
+    for match in _REFERENCE.finditer(text):
+        qualifier = match["external"]
+        target = celex
+        if qualifier:
+            identity = _EU.search(qualifier)
+            target = f"3{identity[1]}R{int(identity[2]):04d}" if identity else None
+        articles = match["articles"]
+        if articles:
+            values = []
+            end = 0
+            for part in re.finditer(_ARTICLE, articles):
+                number = int(re.match(r"\d+", part[0])[0])
+                if articles[end:part.start()].strip() == "to" and values:
+                    if 0 < number - values[-1] <= 1000:
+                        values.extend(range(values[-1] + 1, number))
+                values.append(number)
+                end = part.end()
+            anchors = [("article", f"art_{n}") for n in values if target != celex or n != own]
+        else:
+            anchors = [("annex", f"anx_{n}") for n in re.findall(r"[IVXLCDM]+", match["annexes"])]
+        for kind, anchor in anchors:
+            yield {"raw": match[0], "offset": match.start(), "target_celex": target,
+                   "target_id": node_id(target, kind, anchor) if target else None,
+                   "local_id": anchor, "scope": "internal" if target == celex else "external"}
 
-        print("\nheadline check — Article 6 reaches Annex III:")
-        rec = session.run(
-            "MATCH (a:Article {id:'art_6'})-[:CONTAINS]->(:Paragraph)"
-            "-[r:REFERENCES]->(x:Annex {id:'anx_III'}) RETURN count(r) AS c"
-        ).single()
-        print(f"  art_6 -CONTAINS-> Paragraph -REFERENCES-> anx_III : {rec['c']} edge(s)")
 
-        print("\nmost-referenced targets:")
-        for r in session.run(
-            "MATCH ()-[:REFERENCES]->(t) "
-            "RETURN labels(t)[0] AS label, t.id AS id, count(*) AS c "
-            "ORDER BY c DESC LIMIT 8"
-        ):
-            print(f"  {r['label']:<9} {r['id']:<10} <- {r['c']} refs")
+def document_mentions(doc):
+    celex = doc["celex"]
+    for a in doc["articles"]:
+        for p in a["paragraphs"]:
+            for ref in mentions(p["text"], celex, a["number"]):
+                yield {"source_id": node_id(celex, "paragraph", p["para_id"]), **ref}
+    for annex in doc["annexes"]:
+        for ref in mentions(annex["text"], celex):
+            yield {"source_id": node_id(celex, "annex", annex["id"]), **ref}
 
 
-if __name__ == "__main__":
-    doc = json.loads(JSON_PATH.read_text(encoding="utf-8"))
-    groups = build_edges(doc)
-    driver = GraphDatabase.driver(
-        os.environ["NEO4J_URI"],
-        auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
-    )
-    try:
-        driver.verify_connectivity()
-        print("connected; loading REFERENCES edges...")
-        load_references(driver, groups)
-        report(driver)
-    finally:
-        driver.close()
+def load_references(tx, doc):
+    refs = list(document_mentions(doc))
+    tx.run("""
+        MATCH (d:Document {celex:$celex}) SET d.mentions=$mentions
+    """, celex=doc["celex"], mentions=json.dumps(refs, ensure_ascii=False)).consume()
+
+
+def resolve_references(tx):
+    """Re-resolve pending mentions in either load order, replacing only managed edges."""
+    docs = list(tx.run("MATCH (d:Document {schema_version:2}) RETURN d.celex AS c, d.mentions AS refs"))
+    for d in docs:
+        refs = json.loads(d["refs"])
+        tx.run("""
+            MATCH (:Provision {celex:$c})-[r:REFERENCES {managed:true}]->() DELETE r
+        """, c=d["c"]).consume()
+        resolved = tx.run("""
+            UNWIND $rows AS row
+            MATCH (s:Provision {id:row.source_id}), (t:Provision {id:row.target_id})
+            WITH s,t,row.scope AS scope,collect(row.raw) AS phrases,collect(row.offset) AS offsets
+            MERGE (s)-[r:REFERENCES {managed:true}]->(t)
+            SET r.scope=scope, r.raw=phrases[0], r.mentions=phrases, r.offsets=offsets
+            RETURN s.id AS source, t.id AS target
+        """, rows=[r for r in refs if r["target_id"]])
+        pairs = {(r["source"], r["target"]) for r in resolved}
+        pending = [r for r in refs if (r["source_id"], r["target_id"]) not in pairs]
+        tx.run("MATCH (d:Document {celex:$c}) SET d.unresolved=$pending",
+               c=d["c"], pending=json.dumps(pending, ensure_ascii=False)).consume()
+        print(f"{d['c']}: {len(pairs)} edges, {len(pending)} unresolved mentions")

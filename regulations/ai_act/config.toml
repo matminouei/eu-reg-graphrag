@@ -1,0 +1,12 @@
+slug = "ai_act"
+celex = "32024R1689"
+title = "Regulation (EU) 2024/1689 (Artificial Intelligence Act)"
+aliases = ["AI Act", "EU AI Act", "Artificial Intelligence Act"]
+language = "EN"
+source = "ai_act_32024R1689.html"
+
+[expected]
+articles = 113
+paragraphs = 519
+recitals = 180
+annexes = 13

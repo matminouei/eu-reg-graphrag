@@ -1,47 +1,47 @@
-"""
-Module 2 — rebuild the whole knowledge graph from data/processed/ai_act.json in
-one command: constraints -> structural nodes/CONTAINS -> REFERENCES edges.
-Every step is idempotent (MERGE + IF NOT EXISTS), so this is safe to re-run.
+"""Build selected documents in a dedicated Neo4j database, then resolve references."""
 
-Run:  uv run python -m src.graph.build_graph
-"""
-
-import json
+import argparse
 import os
-from pathlib import Path
 
 from dotenv import load_dotenv
 from neo4j import GraphDatabase
 
-from src.graph.load_references import build_edges, load_references
-from src.graph.load_references import report as report_refs
+from src.graph.load_references import load_references, resolve_references
 from src.graph.load_structure import load_structure
-from src.graph.load_structure import report as report_structure
 from src.graph.schema import ensure_constraints
+from src.regulations import cli_scope, scope_arg, scope_regs
+from src.retrieval.artifacts import digest, read_document
+from src.retrieval.graph_search import ensure_fulltext_index
 
-load_dotenv()
+
+def connect():
+    load_dotenv()
+    return GraphDatabase.driver(os.environ["NEO4J_URI"],
+                                auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]))
 
 
-def main() -> None:
-    doc = json.loads(Path("data/processed/ai_act.json").read_text(encoding="utf-8"))
-    driver = GraphDatabase.driver(
-        os.environ["NEO4J_URI"],
-        auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
-    )
-    try:
-        driver.verify_connectivity()
-        print("== 1. constraints ==")
-        ensure_constraints(driver)
-        print("\n== 2. structural nodes + CONTAINS ==")
-        load_structure(driver, doc)
-        report_structure(driver)
-        print("\n== 3. REFERENCES edges ==")
-        load_references(driver, build_edges(doc))
-        report_refs(driver)
-        print("\ngraph build complete.")
-    finally:
-        driver.close()
+def build(driver, regs):
+    if driver.execute_query("""
+        MATCH (n) WHERE (n:Document AND coalesce(n.schema_version,0) <> 2)
+        OR ((n:Article OR n:Paragraph OR n:Annex OR n:Recital) AND NOT n:Provision)
+        RETURN n LIMIT 1
+    """).records:
+        raise ValueError("Legacy or unrelated graph detected. Use a separate empty Neo4j database.")
+    ensure_constraints(driver)
+    ensure_fulltext_index(driver)
+    with driver.session() as session:
+        with session.begin_transaction() as tx:
+            for reg in regs:
+                doc = read_document(reg)
+                load_structure(tx, doc, reg, digest(reg.output))
+                load_references(tx, doc)
+            resolve_references(tx)
+            tx.commit()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    scope_arg(parser)
+    regs = scope_regs(cli_scope(parser.parse_args()))
+    with connect() as driver:
+        build(driver, regs)
