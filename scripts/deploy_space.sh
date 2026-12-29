@@ -26,7 +26,7 @@ mkdir -p "$STAGE/scripts"
 cp scripts/package_data.py "$STAGE/scripts/"
 cp -r regulations "$STAGE/"
 python3 scripts/package_data.py "$STAGE" --regulation "$REGULATIONS"
-sed -i "s/^ARG REGULATIONS=ai_act$/ARG REGULATIONS=$REGULATIONS/" "$STAGE/Dockerfile"
+sed -i "s/^ARG REGULATIONS=.*$/ARG REGULATIONS=$REGULATIONS/" "$STAGE/Dockerfile"
 
 cat > "$STAGE/README.md" <<'EOF'
 ---

@@ -16,6 +16,7 @@ import re
 from dotenv import load_dotenv
 from src.regulations import interleave, query_args, scope_regs
 from src.identifiers import node_id
+from src.graph.embedded import EmbeddedGraph
 
 load_dotenv()
 
@@ -78,6 +79,8 @@ def entry_nodes(driver, query, celex, k=3):
     text = _lucene_clean(query)
     if not text:
         return []
+    if isinstance(driver, EmbeddedGraph):
+        return driver.entry_nodes(text, celex, k)
     return [r["id"] for r in driver.execute_query("""
         CALL db.index.fulltext.queryNodes('nodeText', $q) YIELD node, score
         WHERE node:Provision AND node.celex=$c
@@ -98,7 +101,15 @@ def seeds_for(reg, query):
 def expand_from_seeds(driver, seeds, scope, max_units=10):
     """Expand article seeds into paragraphs before following one outgoing reference."""
     codes = [r.celex for r in scope_regs(scope)]
-    records = driver.execute_query("""
+    if isinstance(driver, EmbeddedGraph):
+        records = driver.expand(seeds, codes)
+    else:
+        records = _neo4j_expand(driver, seeds, codes)
+    return _select_units(records, codes, max_units)
+
+
+def _neo4j_expand(driver, seeds, codes):
+    return driver.execute_query("""
         UNWIND range(0,size($ids)-1) AS rank
         MATCH (s:Provision {id:$ids[rank]}) WHERE s.celex IN $codes
         OPTIONAL MATCH (s)-[:CONTAINS]->(child:Paragraph)
@@ -116,6 +127,9 @@ def expand_from_seeds(driver, seeds, scope, max_units=10):
                unit.position AS pos,focus.id AS focus_id, focus:Annex AS is_annex
         ORDER BY rank, external DESC, via_reference, is_annex DESC, pos, node_id
     """, ids=list(dict.fromkeys(seeds)), codes=codes).records
+
+
+def _select_units(records, codes, max_units):
     groups = {c: [] for c in codes}
     seen = set()
     counts = {}

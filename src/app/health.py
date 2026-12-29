@@ -43,12 +43,19 @@ def check_graph(driver, scope=None):
     from src.regulations import scope_regs
     from src.retrieval.artifacts import digest, read_document
 
+    from src.graph.embedded import EmbeddedGraph
+
     status = []
     for reg in scope_regs(scope):
-        n = driver.execute_query("""
-            MATCH (d:Document {celex:$c,version:$v})-[:CONTAINS]->(a:Article {celex:$c})
-            RETURN count(a) AS n
-        """, c=reg.celex, v=digest(reg.output)).records[0]["n"]
+        if isinstance(driver, EmbeddedGraph):
+            version, n = driver.versions.get(reg.celex, (None, 0))
+            if version != digest(reg.output):
+                raise RuntimeError(f"{reg.slug}: stale or missing graph")
+        else:
+            n = driver.execute_query("""
+                MATCH (d:Document {celex:$c,version:$v})-[:CONTAINS]->(a:Article {celex:$c})
+                RETURN count(a) AS n
+            """, c=reg.celex, v=digest(reg.output)).records[0]["n"]
         if n != len(read_document(reg)["articles"]):
             raise RuntimeError(f"{reg.slug}: stale or missing graph")
         status.append(f"{reg.slug} {n} articles")

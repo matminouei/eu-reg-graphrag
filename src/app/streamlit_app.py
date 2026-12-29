@@ -145,7 +145,7 @@ st.markdown(
     "Ask a compliance question about the selected regulations. An agent "
     "retrieves from a **knowledge graph** of legal cross-references plus "
     "**semantic search**, then answers with **article-level citations** — every step is "
-    f"shown in the trace. [Source code on GitHub]({REPO_URL})"
+    f"shown in the trace."
 )
 st.caption("A portfolio project, not legal advice. Always check the official text on EUR-Lex.")
 

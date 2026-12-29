@@ -74,11 +74,18 @@ _graph_down_until = 0.0
 
 
 def get_driver():
-    """Lazy Neo4j driver, reused across calls (graph/hybrid strategies)."""
+    """Share the configured graph across requests."""
     global _driver
     if _driver is None:
         with _driver_lock:  # concurrent first calls must not open two pools
             if _driver is None:
+                backend = os.getenv("GRAPH_BACKEND", "neo4j")
+                if backend == "embedded":
+                    from src.graph.embedded import EmbeddedGraph
+                    _driver = EmbeddedGraph(scope_regs())
+                    return _driver
+                if backend != "neo4j":
+                    raise ValueError(f"Unknown GRAPH_BACKEND: {backend}")
                 driver = GraphDatabase.driver(
                     os.environ["NEO4J_URI"],
                     auth=(os.environ["NEO4J_USERNAME"], os.environ["NEO4J_PASSWORD"]),
@@ -155,7 +162,7 @@ def vector_node(state: AgentState) -> dict:
 
 
 def _graph_or_fallback(strategy: str, retrieve, state: AgentState) -> dict:
-    """Run a Neo4j-backed strategy; if the graph is unreachable, degrade to vector
+    """Run a graph-backed strategy; if the graph is unreachable, degrade to vector
     search and say so in the trace instead of failing the whole answer."""
     global _graph_down_until
     t0 = time.time()

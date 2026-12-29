@@ -1,5 +1,5 @@
 # Select public processed artifacts without copying local databases or secrets.
-ARG REGULATIONS=ai_act
+ARG REGULATIONS=all
 FROM python:3.12-slim AS artifacts
 ARG REGULATIONS
 WORKDIR /inputs
@@ -36,7 +36,7 @@ COPY --chown=user src/ ./src/
 
 COPY --chown=user regulations/ ./regulations/
 ARG REGULATIONS
-ENV REGULATIONS=$REGULATIONS
+ENV REGULATIONS=$REGULATIONS GRAPH_BACKEND=embedded
 COPY --from=artifacts --chown=user /export/data/ ./data/
 
 EXPOSE 7860

@@ -172,20 +172,20 @@ uv run python -m src.agent.agent --regulation all "How does CRA Article 12 refer
 
 ## Run with Docker
 
-Complete [the data preparation step](#2-parse-and-index-the-selected-documents) through `embed_corpus` on the host first. The image stages the selected documents, chunks, manifests, embeddings and optional caches through [package_data.py](scripts/package_data.py). It builds the embedded Qdrant store on startup. Neo4j stays external.
+Docker uses the existing files in `data/processed/` for all registered regulations by default. If any are missing, complete [the data preparation step](#2-parse-and-index-the-selected-documents) through `embed_corpus` on the host first. The image stages the selected documents, chunks, manifests, embeddings and optional caches through [package_data.py](scripts/package_data.py). It builds the embedded Qdrant store on startup. Docker builds an in-memory knowledge graph from the same documents. Graph and hybrid search work without Neo4j. SQLite FTS5 ranks keyword matches, so results can differ from Neo4j Lucene. To use a populated external Neo4j database, set `GRAPH_BACKEND=neo4j` and the Neo4j connection variables in `.env`. Live answer generation still requires Groq.
 
 ```bash
-docker build --build-arg REGULATIONS=all -t eu-reg-graphrag .
-docker run --rm -p 127.0.0.1:7860:7860 --env-file .env -e REGULATIONS=all eu-reg-graphrag
+docker build -t eu-reg-graphrag .
+docker run --rm -p 127.0.0.1:7860:7860 --env-file .env eu-reg-graphrag
 ```
 
-Open [localhost:7860](http://localhost:7860). The build argument controls which files are packaged. The runtime variable controls which packaged laws appear in the sidebar. For example, to serve only the CRA from the combined image, stop the first container with Ctrl+C and run
+Open [localhost:7860](http://localhost:7860). A `REGULATIONS` setting in `.env` overrides the image default and controls which packaged laws appear in the sidebar. For example, to serve only the CRA from the combined image, stop the first container with Ctrl+C and run
 
 ```bash
 docker run --rm -p 127.0.0.1:7860:7860 --env-file .env -e REGULATIONS=cra eu-reg-graphrag
 ```
 
-For a smaller single-law image, use the same slug in the build and run commands. The image defaults to AI Act only. Runtime selection must be a subset of the packaged artifacts. A host Neo4j address of `localhost` points inside the container.
+For a smaller single-law image, add `--build-arg REGULATIONS=ai_act` or `--build-arg REGULATIONS=cra` to the build command. Runtime selection must be a subset of the packaged artifacts. A host Neo4j address of `localhost` points inside the container.
 
 The [Dockerfile](Dockerfile) installs locked dependencies, caches the embedding model and runs as an unprivileged user. [.dockerignore](.dockerignore) excludes secrets, raw HTML and local indexes. A failed required vector check stops startup. Docker liveness checks Streamlit's `/_stcore/health`. Run `bash scripts/test_container.sh` to build and smoke-test AI Act-only and combined images without application credentials.
 
@@ -291,7 +291,7 @@ The CLI calls the agent directly, bypassing the UI cache, rate limiter, and chat
 | Strategy | Starting points | Evidence returned |
 |---|---|---|
 | [Vector](src/retrieval/search.py) | Embed the question and rank Qdrant chunks by cosine similarity. | Top five chunks with scores and citations. Useful for a definition expressed in different words. |
-| [Graph](src/retrieval/graph_search.py) | Extract named articles and annexes, then add three Neo4j full-text matches from titles and text. | Follow outgoing `REFERENCES` once and resolve articles into paragraphs. Return up to ten text units. |
+| [Graph](src/retrieval/graph_search.py) | Extract named articles and annexes, then add three full-text matches (SQLite FTS5 in Docker, Lucene in Neo4j) from titles and text. | Follow outgoing `REFERENCES` once and resolve articles into paragraphs. Return up to ten text units. |
 | [Hybrid](src/retrieval/hybrid.py) | Combine explicit references, five vector matches mapped through `node_id`, and three full-text matches. Remove duplicate IDs in that order. | Apply the same graph traversal and return up to twelve text units. |
 
 Graph expansion considers starting nodes first, takes at most four units per source, and removes duplicates. These limits can exclude relevant passages on broad questions. If Neo4j raises an error, the agent records a fallback, runs vector search, and waits 60 seconds before retrying graph retrieval. Standalone graph commands surface database errors directly.
@@ -399,7 +399,7 @@ The [test workflow](.github/workflows/tests.yml) runs the suite on GitHub. Corpu
 | Parser fails or counts differ | Open the downloaded file and confirm it contains the English Act. If the download returned a challenge page, save the HTML from EUR-Lex manually at the same path. Run the ingestion inspection scripts. |
 | Docker fails at `COPY` | Check the selected regulation folders and manifests. Run the build from the repository root. |
 | Qdrant reports a storage lock | Stop the other process using `data/qdrant_multi/`, then retry. |
-| Graph mode returns vector results | Inspect the fallback message, verify Neo4j connectivity and permissions, and check that the database contains articles and the `nodeText` index. Inside Docker, `localhost` points to the container. |
+| Graph mode returns vector results | Check the container logs for graph errors. For the Neo4j backend, verify connectivity and permissions, and check that the database contains articles and the `nodeText` index. Inside Docker, `localhost` points to the container. |
 | Sample answers work but new questions fail | Check the Groq key, quota, generator availability, and app logs. Cached samples bypass live calls. |
 | Retrieval looks stale after rebuilding | Check that chunks and vectors came from the same run. Rebuild the local collection, restart the app, and regenerate cached answers when needed. |
 
