@@ -1,18 +1,26 @@
 # EU Regulations GraphRAG
 
+**[Open the live app](https://eu-reg-graphrag.onrender.com/)** · [Run with Docker](#run-with-docker) · [Deploy on Render](#deploy-on-render)
+
 Ask a question about the AI Act, the CRA, or both and inspect the passages behind the answer. The Streamlit app shows how the agent chose a search method, which provisions it found, and exactly what text it sent to the language model.
 
 For example, ask **“What makes an AI system high-risk?”** Semantic search can find paragraphs about high-risk systems. A paragraph in Article 6 also points to Annex III. The graph records that link, so retrieval can bring the annex into the answer even when its wording differs from the question.
 
 The chat app covers English snapshots of the AI Act and Cyber Resilience Act (CRA). Check citations against the official text before relying on an answer. This is a learning project and does not provide legal advice.
 
-[Quick start](#quick-start) · [Fresh setup](#run-locally) · [Docker](#run-with-docker) · [Build scripts](#how-the-data-is-built) · [Query flow](#how-a-question-becomes-an-answer) · [Evaluation](#evaluation) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [Fresh setup](#run-locally) · [Build scripts](#how-the-data-is-built) · [Query flow](#how-a-question-becomes-an-answer) · [Evaluation](#evaluation) · [Troubleshooting](#troubleshooting)
 
 See the [multi-regulation implementation plan](docs/multi_regulation_plan.md) for the CRA integration, migration steps, and acceptance tests.
 
 ## Quick start
 
-### Build both indexes and launch the app
+### Try a cross-regulation question
+
+In the [live app](https://eu-reg-graphrag.onrender.com/), select **All regulations** and **Hybrid (both)**. Ask “How does CRA Article 12(1) refer to the AI Act?” Expand the retrieval trace to see the link to AI Act Article 15. The [free Render service](https://render.com/docs/free) sleeps after 15 minutes of inactivity, so the first visit may take a few minutes.
+
+To run the same setup locally, use [Docker](#run-with-docker). The repository includes both processed datasets. The app builds its graph in memory and needs only a Groq API key for live answers.
+
+### Rebuild both indexes with Neo4j
 
 Install `uv` and configure [the project’s .env file](#1-install-dependencies-and-configure-services). Set `NEO4J_URI`, `NEO4J_USERNAME` and `NEO4J_PASSWORD` for a **dedicated Neo4j database**. Use an empty instance for the first import. Add `GROQ_API_KEY` for live chat. Stop any previous local Streamlit process before running the script.
 
@@ -31,15 +39,15 @@ Run commands from the repository root with Python 3.12 and `uv`. Choose the path
 | Starting point | Where to start |
 |---|---|
 | Both regulations are already processed | Use the commands below. |
-| Fresh clone or only the old `data/processed/ai_act.json` exists | Follow [Run locally](#run-locally) to generate the new files. |
-| Processed files exist and you want graph traversal | [Set up Neo4j](#3-build-the-graph-in-a-dedicated-neo4j-database). |
-| You want the containerized app | [Run with Docker](#run-with-docker) after preparing the processed files. |
+| Processed folders are missing or only the old `data/processed/ai_act.json` exists | Follow [Run locally](#run-locally) to generate the new files. |
+| You want an external graph database | [Set up Neo4j](#3-build-the-graph-in-a-dedicated-neo4j-database). |
+| You want the containerized app | [Run with Docker](#run-with-docker) using the included files. |
 
 For a prepared checkout, put your `GROQ_API_KEY` in the project’s `.env` for live chat. Run these commands to enable both laws for this session.
 
 ```bash
 uv sync
-export REGULATIONS=all
+export REGULATIONS=all GRAPH_BACKEND=embedded
 uv run python -m src.app.health
 uv run streamlit run src/app/streamlit_app.py
 ```
@@ -71,15 +79,16 @@ REGULATIONS=all
 GROQ_API_KEY=replace_with_your_key
 ```
 
-For graph and hybrid retrieval, add the following settings to the same file. Leave them out for vector-only use.
+For graph and hybrid retrieval in local Streamlit sessions, set `GRAPH_BACKEND=embedded` in `.env`. Docker already uses this setting. To use a dedicated Neo4j database, add the following settings instead and follow [step 3](#3-build-the-graph-in-a-dedicated-neo4j-database).
 
 ```dotenv
+GRAPH_BACKEND=neo4j
 NEO4J_URI=neo4j+s://your-instance.databases.neo4j.io
 NEO4J_USERNAME=neo4j
 NEO4J_PASSWORD=replace_with_your_password
 ```
 
-Choose one value for `REGULATIONS`. If you omit it, the app defaults to `ai_act`. A shell export takes precedence over `.env`, so use `unset REGULATIONS` to return to the file setting. Restart Streamlit after changing the setting.
+Choose one value for `REGULATIONS`. If you omit it, direct Python launches default to `ai_act` and the standard Docker image defaults to `all`. A shell export takes precedence over `.env`, so use `unset REGULATIONS` to return to the file setting. Restart Streamlit after changing the setting.
 
 | Value | Sidebar choices |
 |---|---|
@@ -90,8 +99,8 @@ Choose one value for `REGULATIONS`. If you omit it, the app defaults to `ai_act`
 | What you want to do | What you need |
 |---|---|
 | Parse, embed, and search locally | The HTML file and network access for the first embedding model download. No LLM key is needed. |
-| Generate live answers | A Groq key. Vector-only generation works without Neo4j. |
-| Use graph or hybrid retrieval | A populated Neo4j database. Initial setup creates constraints, writes nodes and relationships, and creates a full-text index. |
+| Generate live answers | A Groq key for any retrieval strategy. |
+| Use graph or hybrid retrieval | Processed documents with `GRAPH_BACKEND=embedded`, or a populated Neo4j database with `GRAPH_BACKEND=neo4j`. |
 | Export traces | Optionally set `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_BASE_URL` for your project. Leave the public key unset to disable export. |
 
 [config.py](src/config.py) reads three optional model overrides. The repository defaults are `GEN_MODEL=openai/gpt-oss-120b` for answers, `ROUTER_MODEL=openai/gpt-oss-20b` for routing and follow-ups, and `JUDGE_MODEL=qwen/qwen3.8-27b` for evaluation. Its `reasoning_kw()` selects parameters for each model family. Check model availability on your account if a call fails.
@@ -136,7 +145,7 @@ If you use Neo4j, refresh the corresponding graph with `uv run python -m src.gra
 
 ### 3. Build the graph in a dedicated Neo4j database
 
-**Keep the previous graph intact.** Use an empty database or a separate Neo4j instance for the new schema. Set `NEO4J_URI`, `NEO4J_USERNAME` and `NEO4J_PASSWORD` to that instance. The loader rejects legacy AI Act nodes. It updates managed data for selected regulations, removes obsolete provision nodes and resolves references across all loaded documents. See the [migration and rollback plan](docs/multi_regulation_plan.md#migration-and-rollback).
+Skip this step for `GRAPH_BACKEND=embedded`. **Keep the previous graph intact.** Use an empty database or a separate Neo4j instance for the new schema. Set `NEO4J_URI`, `NEO4J_USERNAME` and `NEO4J_PASSWORD` to that instance. The loader rejects legacy AI Act nodes. It updates managed data for selected regulations, removes obsolete provision nodes and resolves references across all loaded documents. See the [migration and rollback plan](docs/multi_regulation_plan.md#migration-and-rollback).
 
 ```bash
 uv run python -m src.check_neo4j
@@ -155,7 +164,7 @@ uv run python -m src.app.health
 uv run streamlit run src/app/streamlit_app.py
 ```
 
-Open [localhost:8501](http://localhost:8501). Select **Vector** to try the application without a graph. Live generation requires Groq. Optional services appear as degraded when unconfigured. Once both laws are in Neo4j, try these checks.
+Open [localhost:8501](http://localhost:8501). Select **Vector** to try the application without a graph. Live generation requires Groq. Optional services appear as degraded when unconfigured. Once both laws are available in the selected graph, try these checks.
 
 | Selection | Question | What to inspect |
 |---|---|---|
@@ -172,7 +181,7 @@ uv run python -m src.agent.agent --regulation all "How does CRA Article 12 refer
 
 ## Run with Docker
 
-Docker uses the existing files in `data/processed/` for all registered regulations by default. If any are missing, complete [the data preparation step](#2-parse-and-index-the-selected-documents) through `embed_corpus` on the host first. The image stages the selected documents, chunks, manifests, embeddings and optional caches through [package_data.py](scripts/package_data.py). It builds the embedded Qdrant store on startup. Docker builds an in-memory knowledge graph from the same documents. Graph and hybrid search work without Neo4j. SQLite FTS5 ranks keyword matches, so results can differ from Neo4j Lucene. To use a populated external Neo4j database, set `GRAPH_BACKEND=neo4j` and the Neo4j connection variables in `.env`. Live answer generation still requires Groq.
+Create a local `.env` containing `GROQ_API_KEY=your_key` for live answers. Keep this file out of Git. From the repository root, build and run the image with both regulations.
 
 ```bash
 docker build -t eu-reg-graphrag .
@@ -185,9 +194,32 @@ Open [localhost:7860](http://localhost:7860). A `REGULATIONS` setting in `.env` 
 docker run --rm -p 127.0.0.1:7860:7860 --env-file .env -e REGULATIONS=cra eu-reg-graphrag
 ```
 
+[package_data.py](scripts/package_data.py) selects documents, chunks, manifests, embeddings and optional caches from the checkout. If files are missing, complete [data preparation](#2-parse-and-index-the-selected-documents) through `embed_corpus` before building. At startup the app creates a local Qdrant index and an [in-memory graph](src/graph/embedded.py). SQLite FTS5 ranks keyword matches, so results can differ from Neo4j Lucene.
+
 For a smaller single-law image, add `--build-arg REGULATIONS=ai_act` or `--build-arg REGULATIONS=cra` to the build command. Runtime selection must be a subset of the packaged artifacts. A host Neo4j address of `localhost` points inside the container.
 
 The [Dockerfile](Dockerfile) installs locked dependencies, caches the embedding model and runs as an unprivileged user. [.dockerignore](.dockerignore) excludes secrets, raw HTML and local indexes. A failed required vector check stops startup. Docker liveness checks Streamlit's `/_stcore/health`. Run `bash scripts/test_container.sh` to build and smoke-test AI Act-only and combined images without application credentials.
+
+## Deploy on Render
+
+The [public demo](https://eu-reg-graphrag.onrender.com/) runs as a single Docker web service in Frankfurt on Render’s free plan. It uses the embedded graph and Qdrant. No separate database service is required.
+
+1. In the [Render Dashboard](https://dashboard.render.com/), create a **Web Service** from your GitHub repository. Select `main`, the Docker runtime and the root [Dockerfile](Dockerfile). Leave the Docker command blank to use the image’s startup command.
+2. Under **Environment**, add the settings below. Enter the Groq key directly in Render and keep it out of the repository.
+3. Set the health check path to `/_stcore/health` and deploy. The public demo uses manual deployments. After pushing changes to `main`, choose **Manual Deploy → Deploy latest commit** to publish them.
+
+| Variable | Demo setting | Purpose |
+|---|---|---|
+| `GROQ_API_KEY` | Secret | Enables live answers |
+| `PORT` | `7860` | Matches Streamlit’s port in the Dockerfile |
+| `OPENBLAS_NUM_THREADS` | `1` | Limits numerical library threads |
+| `MALLOC_ARENA_MAX` | `2` | Limits memory allocation arenas |
+
+The image already sets `REGULATIONS=all` and `GRAPH_BACKEND=embedded`. Langfuse tracing is optional. Public requests use the configured Groq account’s quota.
+
+### Verify the deployment
+
+Open the [health endpoint](https://eu-reg-graphrag.onrender.com/_stcore/health) and expect `ok`. This checks Streamlit only. In the app’s **System status** sidebar, verify that the vector index has 1,075 AI Act chunks and 615 CRA chunks, the graph has 113 and 71 articles respectively, and Groq is available. Then try the [cross-regulation question](#try-a-cross-regulation-question) to check retrieval.
 
 ## System overview
 
@@ -198,8 +230,8 @@ EUR-Lex HTML
     │ eurlex_parser.py
     ▼
 document.json
-    ├── build_graph.py ────────────────────────────► Neo4j
-    │                                                structure and cross-references
+    ├── embedded.py ─────► in-memory graph (Docker and Render)
+    ├── build_graph.py ──► Neo4j (optional external graph)
     └── chunk.py ──► chunks.jsonl
                         │ embed_corpus.py
                         ▼
@@ -209,15 +241,15 @@ document.json
                      local Qdrant
 
 Question ──► agent ──┬── vector ──► Qdrant
-                     ├── graph ───► Neo4j
-                     └── hybrid ──► Qdrant + Neo4j
+                     ├── graph ───► embedded graph or Neo4j
+                     └── hybrid ──► Qdrant + selected graph
                                          │
                               passages with citations
                                          ▼
                               Groq ──► answer + trace
 ```
 
-The connection between the stores is **`node_id`**. A chunk has a unique `chunk_id` for search and a `node_id` for looking up its source in Neo4j. Several chunks can point to the same paragraph or annex. This lets a small passage match a question and lead the agent back to the wider provision.
+The connection between the stores is **`node_id`**. A chunk has a unique `chunk_id` for search and a `node_id` for looking up its source in the graph. Several chunks can point to the same paragraph or annex. This lets a small passage match a question and lead the agent back to the wider provision.
 
 ## How the data is built
 
@@ -336,15 +368,6 @@ uv run python -m src.eval.report
 2. [judge.py](src/eval/judge.py) asks a separate model to score **faithfulness** against retrieved evidence and **correctness** against the reference answer. It limits judge context to 4,000 characters and writes scores back to the results file.
 3. [report.py](src/eval/report.py) prints Markdown tables with model names, overall means, and category breakdowns. Archive old results before changing the corpus, retrieval logic, or models so resumed runs stay comparable.
 
-### Historical results
-
-The [evaluation write-up](docs/evaluation.md) reports an initial benchmark and a second recall measurement after splitting long lists into smaller chunks. The generator and judge used in the original benchmark differ from the current defaults. The last two columns below belong to the initial run.
-
-| Strategy | Initial recall | Recall after splitting | Initial faithfulness | Initial correctness |
-|---|---:|---:|---:|---:|
-| Vector | 0.12 | 0.38 | 0.78 | 0.63 |
-| Graph | 0.51 | 0.51 | 0.72 | 0.65 |
-| Hybrid | **0.67** | **0.82** | **0.88** | **0.83** |
 
 ## Maintenance and deployment
 
